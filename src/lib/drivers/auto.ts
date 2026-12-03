@@ -7,6 +7,8 @@ import { infForDriver } from "./package";
  * needs one, and the IPP Class Driver otherwise:
  *   - vendor: the last Test found no driverless format (PWG raster, URF, PDF), or IPP 1.x only;
  *   - vendor: measured slow (median seconds per page of recent completed IPP jobs above a threshold);
+ *   - vendor: slow to report its capabilities (0.9.8): the IPP Class Driver reads them (Get-Printer-Attributes with
+ *     media-col-database) whenever an app opens a document on that printer, so Word and PDF readers wait for it;
  *   - vendor: static hint: raster only (no PDF), no raster compression, 600-dpi colour (old Brother colour lasers);
  *   - driverless otherwise.
  * Once auto mode wants a vendor driver the decision is stored (printers.auto_vendor_reason) and sticks until an admin
@@ -19,9 +21,11 @@ export interface AutoSettings {
   slowSecondsPerPage: number;
   slowMinJobs: number;
   slowMinPages: number;
+  /** 0.9.8: a capability query (Get-Printer-Attributes all + media-col-database) slower than this; 0 turns it off. */
+  slowCapabilitiesSeconds?: number;
 }
 
-export const DEFAULT_AUTO_SETTINGS: AutoSettings = { slowSecondsPerPage: 20, slowMinJobs: 3, slowMinPages: 2 };
+export const DEFAULT_AUTO_SETTINGS: AutoSettings = { slowSecondsPerPage: 20, slowMinJobs: 3, slowMinPages: 2, slowCapabilitiesSeconds: 4 };
 
 export interface PackageForMatch {
   id: string;
@@ -46,6 +50,11 @@ export interface PrinterForDecision {
   autoVendorReason: string | null;
   speedSamples: SpeedSample[];
   lastTest: (Partial<DriverlessCheck> & { ok?: boolean }) | null;
+  /**
+   * 0.9.8: seconds the device just took to answer the capability query the IPP Class Driver makes when an app opens a
+   * document (measured by the poller; not stored: a slow answer becomes the sticky vendor reason). Absent: not measured.
+   */
+  capabilitiesSeconds?: number | null;
 }
 
 export interface DriverDecision {
@@ -196,12 +205,15 @@ export function medianSecondsPerPage(samples: SpeedSample[], s: Pick<AutoSetting
 }
 
 /** Auto mode's evaluation of the device, ignoring stickiness: a reason to use a vendor driver, or null. */
-export function vendorReason(p: Pick<PrinterForDecision, "lastTest" | "speedSamples">, s: AutoSettings = DEFAULT_AUTO_SETTINGS): string | null {
+export function vendorReason(p: Pick<PrinterForDecision, "lastTest" | "speedSamples" | "capabilitiesSeconds">, s: AutoSettings = DEFAULT_AUTO_SETTINGS): string | null {
   const t = p.lastTest;
   if (t && t.ok === false && t.formats !== undefined) return "no driverless format (PWG raster, URF or PDF)";
   if (t && t.ippVersions && t.ippVersions.length > 0 && !t.ippVersions.some((v) => v.startsWith("2."))) return `IPP ${t.ippVersions.join("/")} only`;
   const speed = medianSecondsPerPage(p.speedSamples ?? [], s);
   if (speed && speed.median > s.slowSecondsPerPage) return `slow: median ${Math.round(speed.median)} s/page over ${speed.jobs} jobs`;
+  const capsLimit = s.slowCapabilitiesSeconds ?? 0;
+  if (capsLimit > 0 && p.capabilitiesSeconds != null && p.capabilitiesSeconds > capsLimit)
+    return `slow to open documents: the printer took ${Math.round(p.capabilitiesSeconds)} s to report its capabilities`;
   if (t && t.formats && t.compression && t.compression.length > 0) {
     const raster = t.formats.includes("image/pwg-raster") || t.formats.includes("image/urf");
     const noPdf = !t.formats.includes("application/pdf");

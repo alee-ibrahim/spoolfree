@@ -125,10 +125,14 @@ export async function pollAll(): Promise<number> {
         return null;
       });
     }
-    // Auto driver mode: measure seconds per page of completed IPP jobs (Get-Jobs) to spot slow printers.
-    // A device known to refuse Get-Jobs is not asked again for this either.
-    if (speed && (jobs !== null || p.jobsUnsupportedRevision !== p.revision)) {
-      await measureSpeed(p, now, jobs ?? undefined).catch((e) => console.warn(`[spoolfree] job speed of ${p.name}: ${(e as Error).message}`));
+    // Auto driver mode: measure seconds per page of completed IPP jobs (Get-Jobs) to spot slow printers, and (0.9.8) how
+    // long the device takes to report its capabilities. A device known to refuse Get-Jobs is not asked for jobs again.
+    if (speed) {
+      const capabilitiesSeconds = await measureCapabilities(p, autoSettings().slowCapabilitiesSeconds).catch(() => null);
+      const skipJobs = jobs === null && p.jobsUnsupportedRevision === p.revision;
+      await measureSpeed(p, now, jobs ?? undefined, { capabilitiesSeconds, skipJobs }).catch((e) =>
+        console.warn(`[spoolfree] job speed of ${p.name}: ${(e as Error).message}`),
+      );
     }
     // Device identity (printer-uuid, MACs) for legacy queue matching on PCs: once a day per printer.
     if (s.online && identityDue(p, now)) {
@@ -147,15 +151,60 @@ export function speedDue(p: Pick<PrinterRow, "driverMode" | "autoVendorReason" |
   return !p.speedCheckedAt || now.getTime() - p.speedCheckedAt.getTime() >= minutes * 60_000;
 }
 
-/** Reads completed jobs, stores the samples and, when the printer is now "slow", auto mode's sticky vendor decision. */
-export async function measureSpeed(p: PrinterRow, now: Date, fetched?: Record<string, unknown[]>[]) {
+/**
+ * 0.9.8: what the Windows IPP Class Driver asks a printer when an app (Word, a PDF reader) opens a document on it:
+ * all printer attributes plus media-col-database. Some devices take a minute to build media-col-database (a Brother
+ * MFC-L5700DN on 2022 firmware: 58 s), and every app opening a document waits for it.
+ */
+export const CAPABILITY_ATTRIBUTES = ["all", "media-col-database"];
+
+/**
+ * Seconds the device takes to answer the capability query: the faster of two tries (one try when the first is within
+ * the limit), so a single slow answer does not count. A timeout counts as the timeout. Null when the limit is off or the
+ * device could not be asked (offline, refused).
+ */
+export async function measureCapabilities(
+  p: Pick<PrinterRow, "host" | "port" | "ippPath" | "useTls">,
+  limitSeconds: number | undefined,
+  query: (uri: string, requested: string[], timeoutMs: number) => Promise<unknown> = getPrinterAttributes,
+): Promise<number | null> {
+  if (!limitSeconds || limitSeconds <= 0) return null;
+  const timeoutMs = Math.max(15_000, Math.ceil(limitSeconds * 3000));
+  let best: number | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const started = Date.now();
+    try {
+      await query(printerUri(p), CAPABILITY_ATTRIBUTES, timeoutMs);
+    } catch {
+      // Only running into the timeout says "slow"; any other failure says nothing about speed.
+      if (Date.now() - started < timeoutMs * 0.95) return best;
+    }
+    const seconds = Math.min(Date.now() - started, timeoutMs) / 1000;
+    best = best === null ? seconds : Math.min(best, seconds);
+    if (best <= limitSeconds) break;
+  }
+  return best;
+}
+
+/**
+ * Reads completed jobs, stores the samples and, when the printer is now "slow" (job speed, or 0.9.8 capability query
+ * time measured by the caller), auto mode's sticky vendor decision.
+ */
+export async function measureSpeed(
+  p: PrinterRow,
+  now: Date,
+  fetched?: Record<string, unknown[]>[],
+  opts: { capabilitiesSeconds?: number | null; skipJobs?: boolean } = {},
+) {
   let samples = p.speedSamples;
   try {
     // Jobs already read this cycle by the printer job list are used as they are: no second Get-Jobs.
-    const jobs = fetched ?? (await getCompletedJobs(printerUri(p), JOB_ATTRIBUTES, config().POLL_TIMEOUT_MS, 20));
-    samples = mergeSpeedSamples(p.speedSamples, jobs as Record<string, unknown[]>[], now);
+    if (!opts.skipJobs) {
+      const jobs = fetched ?? (await getCompletedJobs(printerUri(p), JOB_ATTRIBUTES, config().POLL_TIMEOUT_MS, 20));
+      samples = mergeSpeedSamples(p.speedSamples, jobs as Record<string, unknown[]>[], now);
+    }
   } finally {
-    const sticky = newStickyReason({ ...p, speedSamples: samples }, autoSettings());
+    const sticky = newStickyReason({ ...p, speedSamples: samples, capabilitiesSeconds: opts.capabilitiesSeconds ?? null }, autoSettings());
     await db()
       .update(schema.printers)
       .set({ speedSamples: samples, speedCheckedAt: now, ...(sticky ? { autoVendorReason: sticky, autoVendorAt: now } : {}) })
@@ -163,7 +212,7 @@ export async function measureSpeed(p: PrinterRow, now: Date, fetched?: Record<st
     if (sticky) {
       await db()
         .insert(schema.auditLog)
-        .values({ actor: "poller", action: "printer.driver_auto", entityType: "printer", entityId: p.id, details: { mode: "vendor", reason: sticky, source: "job speed" } });
+        .values({ actor: "poller", action: "printer.driver_auto", entityType: "printer", entityId: p.id, details: { mode: "vendor", reason: sticky, source: sticky.startsWith("slow to open") ? "capability query" : "job speed" } });
       console.log(`[spoolfree] ${p.name}: auto driver mode switched to vendor (${sticky})`);
     }
   }

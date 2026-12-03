@@ -187,6 +187,7 @@ Everything is an environment variable, documented in [`.env.example`](.env.examp
 | `DRIVER_PACKAGE_MAX_MB` | `200` | Largest vendor driver package (zip), stored in Postgres ([docs/drivers.md](docs/drivers.md)). |
 | `DRIVER_AUTO_SLOW_SECONDS_PER_PAGE` | `20` | Auto driver mode: a median above this (over `DRIVER_AUTO_SLOW_MIN_JOBS`=3 jobs of at least `DRIVER_AUTO_SLOW_MIN_PAGES`=2 pages) means slow. |
 | `DRIVER_AUTO_SPEED_INTERVAL_MINUTES` | `30` | How often the poller reads completed IPP jobs to measure speed; `0` turns it off. |
+| `DRIVER_AUTO_SLOW_CAPABILITIES_SECONDS` | `4` | Auto mode: a printer slower than this to report its capabilities (apps wait for it when opening documents) gets a vendor driver; `0` turns it off. |
 | `METRICS_TOKEN` | | Bearer token required to scrape `/metrics`. |
 | `DEV_FAKE_AD`, `DEV_FAKE_AD_FILE`, `DEV_LOGIN` | `0` | Development only; ignored by production builds. |
 

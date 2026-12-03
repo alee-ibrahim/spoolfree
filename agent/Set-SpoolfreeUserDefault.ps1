@@ -19,13 +19,18 @@ $ErrorActionPreference = 'SilentlyContinue'
 Import-Module (Join-Path $PSScriptRoot 'Spoolfree.Agent.psm1') -Force
 
 function Set-UserDefault([string]$Name) {
-    $escaped = $Name.Replace('\', '\\').Replace("'", "\'")
-    $printer = Get-CimInstance -ClassName Win32_Printer -Filter "Name='$escaped'"
-    if (-not $printer) { return $false }
+    # 0.9.8: no Win32_Printer here. Any Win32_Printer query (even with a Name filter) makes Windows open the
+    # settings of EVERY queue, and an IPP Class Driver queue asks its printer for its capabilities: 23-40 s per
+    # query measured on PCs with 6-7 driverless queues, at every logon, while the user starts Word and Outlook.
+    if (-not $Name -or -not (Get-SpoolfreeQueueByName -Name $Name)) { return $false }
     # Stop Windows from replacing the default with the last-used printer.
     New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' -Name LegacyDefaultPrinterMode -Value 1 -PropertyType DWord -Force | Out-Null
-    $result = Invoke-CimMethod -InputObject $printer -MethodName SetDefaultPrinter
-    return ($result.ReturnValue -eq 0)
+    try {
+        (New-Object -ComObject WScript.Network).SetDefaultPrinter($Name)
+    } catch {
+        return $false
+    }
+    return ((Get-SpoolfreeUserDefaultQueue) -eq $Name)
 }
 
 $userKey = 'HKCU:\Software\Spoolfree'
@@ -127,7 +132,7 @@ if ($currentDefault) {
     $map = Merge-SpoolfreeRemovedMap -Previous (Get-SpoolfreeProperty $takeover 'removedMap') -New $removedHere
     $replacement = $null
     foreach ($k in $map.Keys) { if ($k -ieq $currentDefault) { $replacement = $map[$k]; break } }
-    if ($replacement -and -not (Get-CimInstance -ClassName Win32_Printer -Filter ("Name='{0}'" -f $currentDefault.Replace('\', '\\').Replace("'", "\'")))) {
+    if ($replacement -and -not (Get-SpoolfreeQueueByName -Name $currentDefault)) {
         if (-not (Set-UserDefault $replacement)) {
             New-ItemProperty -Path $userKey -Name PendingDefault -Value $replacement -PropertyType String -Force | Out-Null
         }
