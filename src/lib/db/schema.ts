@@ -87,7 +87,14 @@ export interface DriverInf {
   manufacturers: string[];
   /** Printer drivers in the INF's NTamd64 models sections: the name (Add-PrinterDriver -Name) and its hardware IDs. */
   models: { name: string; hardwareIds: string[] }[];
+  /**
+   * 0.9.9: architectures the INF's [Manufacturer] section has models for ("x64", "arm64", "x86"). Missing for packages
+   * uploaded before 0.9.9: agents then read the INF once themselves.
+   */
+  architectures?: InfArchitecture[];
 }
+
+export type InfArchitecture = "x64" | "arm64" | "x86";
 
 /** One completed IPP job measured by the poller (Get-Jobs): seconds per page. */
 export interface SpeedSample {
@@ -234,7 +241,10 @@ export const driverPackages = pgTable(
     size: bigint("size", { mode: "number" }).notNull(),
     /** Lower-case hex SHA-256 of the zip. */
     sha256: text("sha256").notNull(),
-    /** Only "x64" is supported. */
+    /**
+     * Architectures the package's printer INFs have drivers for, comma-separated ("x64", "x64,arm64"). Every package
+     * has x64 drivers (required at upload). 0.9.9: read from the INFs at upload; packages uploaded before say "x64".
+     */
     architecture: text("architecture").notNull().default("x64"),
     /**
      * A brand's universal driver (Brother Universal, HP UPD): auto mode uses it for any printer of that manufacturer
@@ -378,9 +388,10 @@ export interface AgentReport {
 /**
  * Vendor driver results in agent reports: installed / present (already installed), wpp-blocked (Windows Protected
  * Print Mode: driverless used instead), failed, fallback (driverless queue kept or created instead), vendor-fallback
- * (0.8.1: a driverless printer whose -IppURL failed on this PC got its vendor-driver queue instead).
+ * (0.8.1: a driverless printer whose -IppURL failed on this PC got its vendor-driver queue instead), arch-unsupported
+ * (0.9.9: the package has no driver for the PC's architecture, e.g. amd64 only on an ARM64 PC: driverless used).
  */
-export const AGENT_DRIVER_STATES = ["installed", "present", "wpp-blocked", "failed", "fallback", "vendor-fallback"] as const;
+export const AGENT_DRIVER_STATES = ["installed", "present", "wpp-blocked", "failed", "fallback", "vendor-fallback", "arch-unsupported"] as const;
 
 export const AGENT_UPDATE_STATES = ["current", "pending", "updated", "rolled-back", "failed", "skipped"] as const;
 

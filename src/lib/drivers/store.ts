@@ -6,7 +6,7 @@ import path from "node:path";
 import { asc, eq, sql } from "drizzle-orm";
 import type { db as dbFn } from "../db";
 import * as schema from "../db/schema";
-import { driverNames, inspectDriverPackage, type PackageInspection } from "./package";
+import { driverNames, inspectDriverPackage, packageArchitectures, type PackageInspection } from "./package";
 import { fileSource } from "./zip";
 import type { PackageForMatch } from "./auto";
 
@@ -112,7 +112,7 @@ export async function ingestDriverPackage(d: Db, input: IngestInput): Promise<In
             fileName: input.fileName?.slice(0, 255) ?? null,
             size: input.file.size,
             sha256: input.file.sha256,
-            architecture: "x64",
+            architecture: packageArchitectures(inspection.infs),
             universal: !!input.universal,
             universalDriver,
             manufacturer: inspection.manufacturer,

@@ -153,16 +153,22 @@ node cli/spoolfree-cli.mjs drivers delete "Old package" --dry-run
 
 The upload is refused unless:
 
-- the zip is readable and contains no unsafe paths (absolute, drive letters, `..`) and no encrypted entries;
+- the zip is readable and contains no unsafe paths (absolute, drive letters, `..`) and no encrypted entries (entries may
+  use `/` or `\` as the separator; agents 0.9.9+ extract both);
 - at least one INF is printer class (`Class=Printer`) and has an **NTamd64** models section;
 - that INF's `[Version]` names a `CatalogFile` (or `CatalogFile.NTamd64`), and that file is in the zip next to it.
 
 The server records:
 
 - the name, file name, size and SHA-256 of the zip;
-- the architecture (x64);
-- per INF: its path, catalog, `DriverVer`, provider, manufacturers, and every driver name (the
-  `Add-PrinterDriver -Name` value) with its hardware IDs;
+- the architectures (0.9.9: every architecture the printer INFs have models for, such as `x64` or `x64,arm64`; shown
+  on the Drivers page; packages uploaded before 0.9.9 say `x64`);
+- per INF: its path, catalog, `DriverVer`, provider, manufacturers, every driver name (the `Add-PrinterDriver -Name`
+  value) with its hardware IDs, and (0.9.9) its architectures, which the manifest passes to agents
+  (`driver.architectures`) so an ARM64 PC never downloads an amd64-only package. Packages uploaded before 0.9.9 have no
+  per-INF architectures; an ARM64 PC then reads the INF once itself and remembers the result
+  ([agent.md](agent.md#vendor-driver-queues-07)). To give ARM64 PCs a vendor driver, upload a package whose INF has
+  `NTarm64` models (many Microsoft Update Catalog drivers do not);
 - for universal packages, the universal flag and driver;
 - the uploader and the date.
 
@@ -249,7 +255,9 @@ printer, and the next sync retries the vendor driver.
 *"vendor driver not allowed under WPP"* (Agents page) and uses the driverless queue.
 
 The agent's report lists each queue with its driver and port (`queues`) and the vendor driver results (`drivers`:
-`installed`, `present`, `wpp-blocked`, `failed`, `fallback`, and from 0.8.1 `vendor-fallback`). Each queue also
+`installed`, `present`, `wpp-blocked`, `failed`, `fallback`, from 0.8.1 `vendor-fallback`, and from 0.9.9
+`arch-unsupported`: the package has no driver for the PC's architecture, such as an amd64-only package on an ARM64 PC,
+so the driverless queue is used there). Each queue also
 says whether it is on the per-PC vendor fallback (`vendorFallback`: the package name, 0.8.1). On the Agents page,
 vendor queues show "<queue>: <driver> on <port>", with a **Vendor fallback** badge where it applies.
 

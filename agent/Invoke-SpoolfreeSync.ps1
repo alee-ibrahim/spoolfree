@@ -170,6 +170,36 @@ try {
 # A version installed by self-update is pending until it gets this far; the launcher then clears it.
 try { if (Confirm-SpoolfreeAgentRun) { Write-Log "Agent $(Get-SpoolfreeAgentVersion) verified a manifest after its update." } } catch { Write-Log "Confirming the agent update failed: $($_.Exception.Message)" }
 
+# 0.9.9: the Print Spooler first. Stopped with start type Automatic: started once. Still stopped or not answering: one
+# clear error, no queue work (it would only fail with misleading errors), but self-update and the report still run.
+$spooler = Get-SpoolfreeSpoolerState -NoStart:$WhatIfPreference
+if ($spooler.Started) { Write-Log 'The Print Spooler was stopped (start type Automatic): started it.' }
+if (-not $spooler.Ok) {
+    Write-Log $spooler.Message
+    if ((Split-Path $PSScriptRoot -Leaf) -eq 'current' -and $PSCmdlet.ShouldProcess('Spoolfree agent', 'self-update')) {
+        try {
+            $msg = Invoke-SpoolfreeAgentUpdate -Manifest $manifest -BaseUrl $base -Token $cfg.MachineToken -PublicKey $cfg.PublicKey -Root (Split-Path $PSScriptRoot -Parent)
+            if ($msg) { Write-Log $msg }
+        } catch { Write-Log $_.Exception.Message }
+    }
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $report = [ordered]@{
+        agentVersion   = Get-SpoolfreeAgentVersion
+        osVersion      = $(if ($os) { "$($os.Caption) ($($os.BuildNumber))" } else { [Environment]::OSVersion.VersionString })
+        manifestSerial = [string]$manifest.serial
+        applied        = @(Get-SpoolfreeInstalled | ForEach-Object { [string]$_.Name } | Select-Object -First 200)
+        added          = @()
+        removed        = @()
+        defaultPrinter = $manifest.defaultPrinter
+        errors         = @($spooler.Message)
+        update         = $(try { Get-SpoolfreeUpdateReport } catch { [ordered]@{ state = 'current' } })
+        durationMs     = [int]((Get-Date) - $started).TotalMilliseconds
+    }
+    try { Invoke-SpoolfreeHttp -Uri "$base/api/agent/report" -Method POST -Token $cfg.MachineToken -Body $report | Out-Null } catch { Write-Log "Report failed: $($_.Exception.Message)" }
+    Write-Log 'Done: sync skipped (Print Spooler not usable).'
+    exit 1
+}
+
 $wpp = Test-SpoolfreeProtectedPrintMode
 $method = Get-SpoolfreeInstallMethod -IppUrlSupported (Test-SpoolfreeIppUrlSupported) -ProtectedPrintMode $wpp
 # Queues created with the TCP/IP fallback after Add-Printer -IppURL failed, and printers this PC is left without.
@@ -239,7 +269,17 @@ if ($migrate.Count) { Write-Log "Old-fallback queues (IPP Class Driver on a RAW 
 # fails, retried after 24 h.
 $markerByName = @{}
 foreach ($m in @(Get-SpoolfreeInstalled)) { $markerByName[([string]$m.Name).ToLowerInvariant()] = $m }
-$desired = @(foreach ($p in @($manifest.printers)) { Get-SpoolfreeEffectivePrinter -Printer $p -Marker $markerByName[([string]$p.name).ToLowerInvariant()] -VendorAllowed (-not $wpp) })
+# 0.9.9: a vendor driver (or vendor fallback) whose package has no driver for this PC's architecture (an amd64-only
+# package on an ARM64 PC) is left out: the printer stays driverless here, nothing is downloaded, no error.
+$pcArch = Get-SpoolfreeOsArchitecture
+$archSkipped = New-Object System.Collections.Generic.List[object]
+$manifestPrinters = @(foreach ($p in @($manifest.printers)) {
+        if ($pcArch -eq 'x64' -or $wpp) { $p; continue }
+        $r = Resolve-SpoolfreeArchitecturePrinter -Printer $p -Architecture $pcArch -KnownArchitectures { param($s) Get-SpoolfreeDriverArchitectures -Sha256 $s }
+        foreach ($s in @($r.Skipped)) { $archSkipped.Add([pscustomobject]@{ Printer = [string]$p.name; Vendor = $s.Vendor; Message = $s.Message }) }
+        $r.Printer
+    })
+$desired = @(foreach ($p in $manifestPrinters) { Get-SpoolfreeEffectivePrinter -Printer $p -Marker $markerByName[([string]$p.name).ToLowerInvariant()] -VendorAllowed (-not $wpp) })
 $holdFallback = @(foreach ($d in $desired) {
         $m = $markerByName[([string]$d.name).ToLowerInvariant()]
         if ($m -and $m.VendorFallback -and -not (Test-SpoolfreeVendorFallbackPrinter $d) -and -not (Test-SpoolfreeMigrateDue $m.MigrateTried)) { [string]$d.name }
@@ -249,6 +289,10 @@ foreach ($step in $plan) { if ($step.Action -eq 'Replace' -and $holdFallback -co
 
 # Vendor drivers (0.7): not allowed under Windows Protected Print Mode; those printers stay driverless.
 $driverResults = New-Object System.Collections.Generic.List[object]
+foreach ($s in $archSkipped) {
+    $driverResults.Add([ordered]@{ printer = $s.Printer; status = 'arch-unsupported'; driverName = $s.Vendor.DriverName; message = $s.Message })
+    Write-Log "$($s.Printer): $($s.Message)."
+}
 foreach ($p in $desired) {
     $v = Get-SpoolfreeVendorDriver $p
     if ($v -and $wpp) {
@@ -293,7 +337,7 @@ $lateRemoved = @{}
 # $QueueName. Throws on failure.
 function Install-VendorQueue($printer, [string]$QueueName, [string]$Status, [string]$Message) {
     $v = Get-SpoolfreeVendorDriver $printer
-    $state = Install-SpoolfreeVendorDriver -Vendor $v -BaseUrl $base -Token $cfg.MachineToken
+    $state = Install-SpoolfreeVendorDriver -Vendor $v -BaseUrl $base -Token $cfg.MachineToken -Architecture $pcArch
     if ($state -eq 'installed') { Write-Log "$($printer.name): installed vendor driver '$($v.DriverName)' from package '$($v.PackageName)' (sha256 $($v.Sha256))." }
     Install-SpoolfreePrinter -Printer $printer -Method 'Vendor' -ServerId $serverId -QueueName $QueueName
     # 0.8.1: a vendor fallback queue is marked, so later syncs keep it (Get-SpoolfreeEffectivePrinter).
@@ -322,9 +366,16 @@ function Install-SyncStep($step) {
             return
         } catch {
             $why = $_.Exception.Message
-            $errors.Add("${name}: vendor driver failed: $why")
-            $driverResults.Add([ordered]@{ printer = $name; status = 'fallback'; driverName = $v.DriverName; message = "vendor driver failed ($why); driverless queue created instead" })
-            Write-Log "${name}: vendor driver failed: $why. Creating the driverless queue instead."
+            $archWhy = Test-SpoolfreeArchitectureError $why
+            if ($archWhy) {
+                # 0.9.9: found out now (package read once); later syncs leave the vendor driver out before planning.
+                $driverResults.Add([ordered]@{ printer = $name; status = 'arch-unsupported'; driverName = $v.DriverName; message = $archWhy })
+                Write-Log "${name}: $archWhy."
+            } else {
+                $errors.Add("${name}: vendor driver failed: $why")
+                $driverResults.Add([ordered]@{ printer = $name; status = 'fallback'; driverName = $v.DriverName; message = "vendor driver failed ($why); driverless queue created instead" })
+                Write-Log "${name}: vendor driver failed: $why. Creating the driverless queue instead."
+            }
             if (Get-SpoolfreeQueueByName -Name $name) { throw "a queue named $name exists after the failed vendor install" }
         }
     }
@@ -375,7 +426,16 @@ function Switch-SyncQueue($step) {
     $name = [string]$step.Name
     $tmp = Get-SpoolfreeSwitchQueueName $name
     $left = Get-SpoolfreeQueueByName -Name $tmp
-    if ($left -and ([string]$left.Comment).StartsWith('Managed by Spoolfree')) { Remove-SpoolfreeQueue -Name $tmp }
+    $mine = $left -and ([string]$left.Comment).StartsWith('Managed by Spoolfree')
+    # 0.9.9: an earlier switch created the new queue but the old one is still pending deletion (stuck jobs). The new
+    # queue is the working one: keep it, report the jobs, and do not create it again at every sync.
+    if ($mine -and (Test-SpoolfreeQueuePendingDeletion (Get-SpoolfreeQueueByName -Name $name))) {
+        $msg = Get-SpoolfreeStuckQueueMessage -Name $name -Jobs @(Get-SpoolfreeQueueJobs -Name $name)
+        $errors.Add("${name}: switch waiting: $msg Meanwhile '$tmp' is the working queue.")
+        Write-Log "${name}: switch waiting: $msg"
+        return
+    }
+    if ($mine) { Remove-SpoolfreeQueue -Name $tmp }
     $v = Get-SpoolfreeVendorDriver $step.Printer
     $useVendor = [bool]($v -and -not $wpp)
     $isMigration = $migrate -contains $name
@@ -388,6 +448,12 @@ function Switch-SyncQueue($step) {
     } catch {
         $why = $_.Exception.Message
         if (Get-SpoolfreeQueueByName -Name $tmp) { try { Remove-SpoolfreeQueue -Name $tmp } catch { Write-Log "${name}: could not remove ${tmp}: $($_.Exception.Message)" } }
+        $archWhy = if ($useVendor) { Test-SpoolfreeArchitectureError $why } else { $null }
+        if ($archWhy) {
+            $driverResults.Add([ordered]@{ printer = $name; status = 'arch-unsupported'; driverName = $v.DriverName; message = $archWhy })
+            Write-Log "${name}: $archWhy; the current queue stays."
+            return
+        }
         if ($useVendor) {
             $errors.Add("${name}: vendor driver failed, kept the current queue: $why")
             $driverResults.Add([ordered]@{ printer = $name; status = 'fallback'; driverName = $v.DriverName; message = "vendor driver failed ($why); current queue kept" })
@@ -444,6 +510,28 @@ function Switch-SyncQueue($step) {
     $added.Add($name)
 }
 
+# 0.9.9: removes a temporary "<name> (Spoolfree)" queue of an earlier switch, unless it still has jobs. Returns $true
+# when it is gone. Users whose default it was get "<name>" back (the default restore below, and the logon task).
+function Remove-LeftoverSwitchQueue([string]$Name, [string]$Why = '') {
+    $tmp = Get-SpoolfreeSwitchQueueName $Name
+    $q = Get-SpoolfreeQueueByName -Name $tmp
+    if (-not $q) { return $true }
+    if (-not ([string]$q.Comment).StartsWith('Managed by Spoolfree')) { return $false }
+    $jobs = @(Get-SpoolfreeQueueJobs -Name $tmp)
+    if ($jobs.Count) {
+        Write-Log "Leftover temporary queue '$tmp' has $($jobs.Count) job(s); removed once they are done."
+        return $false
+    }
+    try {
+        Remove-SpoolfreeQueue -Name $tmp
+        Write-Log "Leftover temporary queue '$tmp' removed$Why."
+        return $true
+    } catch {
+        Write-Log "Leftover temporary queue '$tmp': remove failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 foreach ($step in $plan) {
     if (-not $PSCmdlet.ShouldProcess($step.Name, $step.Action)) { continue }
     try {
@@ -453,6 +541,7 @@ foreach ($step in $plan) {
                 if ((Get-SpoolfreeProperty $step 'MakeBeforeBreak') -and (Get-SpoolfreeQueueByName -Name $step.Name)) { Switch-SyncQueue $step }
                 else {
                     if (Get-SpoolfreeQueueByName -Name $step.Name) { Uninstall-SpoolfreePrinter -Name $step.Name }
+                    else { Remove-LeftoverSwitchQueue ([string]$step.Name) }
                     Install-SyncStep $step
                 }
             }
@@ -491,6 +580,14 @@ if ($lateRemoved.Count -and $PSCmdlet.ShouldProcess('legacy takeover rules', 'pu
     foreach ($k in $lateRemoved.Keys) { $legacyRemoved[$k] = $lateRemoved[$k] }
     try { Set-SpoolfreeTakeoverState -Servers $legacyServers -Rules $legacyRules.ToArray() -Removed $lateRemoved -Recreated @{} }
     catch { Write-Log "Publishing takeover rules failed: $($_.Exception.Message)" }
+}
+# 0.9.9: temporary "<name> (Spoolfree)" queues left by an interrupted or failed switch (or by an agent before 0.9.9)
+# go whenever "<name>" exists and is not pending deletion; a temporary queue with jobs stays until they are done.
+if ($PSCmdlet.ShouldProcess('temporary switch queues', 'remove leftovers')) {
+    try {
+        $leftovers = @(Get-SpoolfreeLeftoverSwitchQueues -Queues @(Get-Printer -ErrorAction Stop) -Names @($manifest.printers | ForEach-Object { [string]$_.name }))
+        foreach ($t in $leftovers) { [void](Remove-LeftoverSwitchQueue ($t.Substring(0, $t.Length - (Get-SpoolfreeSwitchQueueName '').Length)) ' (its final queue exists)') }
+    } catch { Write-Log "Checking for leftover temporary queues failed: $($_.Exception.Message)" }
 }
 # 0.9.9: users whose default was a queue re-created (or replaced) above get it back now, under its final name: a one-off
 # task in each logged-on user's session sets it (Set-SpoolfreeUserDefault.ps1 -DefaultOnly). Users without a session

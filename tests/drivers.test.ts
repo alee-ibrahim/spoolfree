@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decideDriver, hardwareIdMatch, hardwareIdMatches, matchPackage, medianSecondsPerPage, mergeSpeedSamples, newStickyReason, parseDeviceId, vendorReason, type PackageForMatch, type PrinterForDecision } from "@/lib/drivers/auto";
 import { decodeInf, parseInf } from "@/lib/drivers/inf";
-import { DriverPackageError, driverNames, inspectDriverPackage } from "@/lib/drivers/package";
+import { DriverPackageError, driverNames, inspectDriverPackage, packageArchitectures } from "@/lib/drivers/package";
 import { bufferSource, listEntries, readEntry, unsafeEntryName } from "@/lib/drivers/zip";
 import { buildManifest, manifestNamesPackage } from "@/lib/manifest";
 import { brotherInf, makeZip } from "./helpers/zip";
@@ -45,6 +45,16 @@ describe("INF parser", () => {
     }
   });
 
+  it("reads the architectures [Manufacturer] decorates models for (0.9.9)", () => {
+    expect(parseInf(decodeInf(brotherInf())).architectures).toEqual(["x64"]);
+    // HP UPD style: several decorations per architecture, arm64 included.
+    const hp = parseInf("[Version]\nClass=Printer\n[Manufacturer]\n%MFG%=Models,ntx86.6.0.3,ntamd64.6.0.3,ntarm64,ntamd64.6.1\n");
+    expect(hp.architectures).toEqual(["arm64", "x64", "x86"]);
+    expect(parseInf("[Version]\nClass=Printer\n[Manufacturer]\n%MFG%=Models\n").architectures).toEqual(["x86"]);
+    expect(packageArchitectures([{ ...exactPkg.infs[0], architectures: ["arm64", "x64"] }])).toBe("x64,arm64");
+    expect(packageArchitectures(exactPkg.infs)).toBe("x64");
+  });
+
   it("prefers CatalogFile.NTamd64", () => {
     const inf = parseInf("[Version]\nClass=Printer\nCatalogFile=x86.cat\nCatalogFile.NTamd64=\"x64.cat\"\n");
     expect(inf.catalogFile).toBe("x64.cat");
@@ -62,7 +72,7 @@ describe("driver package inspection", () => {
     const r = await inspectDriverPackage(bufferSource(zip));
     expect(r.manufacturer).toBe("Brother");
     expect(r.infs).toHaveLength(1);
-    expect(r.infs[0]).toMatchObject({ path: "BROCH12A.INF", catalog: "BROCH12A.cat" });
+    expect(r.infs[0]).toMatchObject({ path: "BROCH12A.INF", catalog: "BROCH12A.cat", architectures: ["x64"] });
     expect(driverNames(r.infs)).toEqual(["Brother HL-3150CDN series", "Brother HL-3170CDW series"]);
   });
 
@@ -345,6 +355,19 @@ describe("manifest", () => {
     });
     expect(m.printers[1].driverMode).toBe("driverless");
     expect(m.printers[1].driver).toBeUndefined();
+  });
+
+  it("names the INF's architectures when the package knows them (0.9.9)", () => {
+    const base = { id: "p1", name: "Bureau", host: "192.0.2.12", port: 631, ippPath: "/ipp/print", useTls: false, model: null, location: null, revision: 1 };
+    const pkg: PackageForMatch = { ...exactPkg, infs: [{ ...exactPkg.infs[0], architectures: ["arm64", "x64"] }] };
+    const m = buildManifest({
+      resolution: { printers: [{ printerId: "p1", source: [] } as never], defaultPrinterId: null } as never,
+      printers: new Map([["p1", { ...base, driver: decideDriver(printer({ deviceId: DEVICE_ID, lastTest: { ippVersions: ["1.1"] } }), [pkg]) }]]),
+      computer: { objectGuid: "g", dn: "CN=PC", name: "PC" },
+      now: new Date("2026-11-08T00:00:00Z"),
+      ttlHours: 1,
+    });
+    expect(m.printers[0].driver?.architectures).toEqual(["arm64", "x64"]);
   });
 });
 

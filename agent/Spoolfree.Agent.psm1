@@ -1653,8 +1653,8 @@ function ConvertTo-SpoolfreeVendorDriver {
     <#
     .SYNOPSIS
         Pure: a manifest driver entry ({ packageId, packageName, sha256, size, url, driverName, inf, catalog, protocol,
-        lprQueue }) as an object (PackageId, PackageName, Sha256, Size, Url, DriverName, Inf, Catalog, Protocol,
-        LprQueue), or $null when the entry is missing or not valid.
+        lprQueue, architectures }) as an object (PackageId, PackageName, Sha256, Size, Url, DriverName, Inf, Catalog,
+        Protocol, LprQueue, Architectures), or $null when the entry is missing or not valid.
     #>
     param($Driver)
     $d = $Driver
@@ -1673,7 +1673,10 @@ function ConvertTo-SpoolfreeVendorDriver {
     if (-not $lpr) { $lpr = 'lp' }
     $size = 0L
     [void][long]::TryParse([string](Get-SpoolfreeProperty $d 'size'), [ref]$size)
+    # 0.9.9: the architectures the driver's INF supports (servers 0.9.9+; empty when the server does not know).
+    $arch = @(Get-SpoolfreeProperty $d 'architectures' | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() } | Where-Object { $_ -match '^(x64|arm64|x86)$' })
     return [pscustomobject]@{
+        Architectures = $arch
         PackageId   = [string](Get-SpoolfreeProperty $d 'packageId')
         PackageName = [string](Get-SpoolfreeProperty $d 'packageName')
         Sha256      = $sha
@@ -1801,6 +1804,143 @@ function Get-SpoolfreeInfCatalog {
     return $plain
 }
 
+# ---------------------------------------------------------------------------
+# Driver architectures (0.9.9). A printer driver must be native to the PC: an ARM64 PC cannot use an amd64-only package
+# (pnputil stages it, then Add-PrinterDriver fails with "The specified driver does not exist in the driver store"). The
+# architectures a package supports come from the [Manufacturer] decorations of its INF (NTamd64 -> x64, NTarm64 ->
+# arm64, NTx86 or none -> x86): from the manifest (driver.architectures, servers 0.9.9+) or, for packages uploaded
+# before, from the INF itself after one download, remembered per package (HKLM:\SOFTWARE\Spoolfree\Drivers\<sha256>).
+# On a PC whose architecture the package does not support, the printer stays driverless (no download, no error).
+# ---------------------------------------------------------------------------
+
+$script:ArchitectureErrorPrefix = 'Unsupported architecture: '
+
+function Test-SpoolfreeArchitectureError {
+    <# Pure: is this Install-SpoolfreeVendorDriver error "no driver for this PC's architecture"? Returns the message without the prefix, or $null. #>
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    if (([string]$Message).StartsWith($script:ArchitectureErrorPrefix)) { return $Message.Substring($script:ArchitectureErrorPrefix.Length) }
+    return $null
+}
+
+function Get-SpoolfreeInfArchitectures {
+    <# Pure: the architectures an INF's [Manufacturer] section decorates its models for ('x64', 'arm64', 'x86'), sorted. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return @() }
+    $inMfg = $false
+    $set = @{}
+    foreach ($raw in ($Text -split "`r?`n")) {
+        $line = ($raw -replace ';.*$', '').Trim()
+        if (-not $line) { continue }
+        if ($line -match '^\[(.+)\]$') { $inMfg = ($Matches[1].Trim() -ieq 'Manufacturer'); continue }
+        if (-not $inMfg) { continue }
+        $value = if ($line -match '^[^=]*=(.*)$') { $Matches[1] } else { $line }
+        $parts = @($value.Split(',') | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+        if ($parts.Count -le 1) { $set['x86'] = $true; continue }
+        foreach ($d in ($parts | Select-Object -Skip 1)) {
+            switch -Regex ($d) {
+                '^(?i)ntamd64(\.|$)' { $set['x64'] = $true }
+                '^(?i)ntarm64(\.|$)' { $set['arm64'] = $true }
+                '^(?i)ntx86(\.|$)' { $set['x86'] = $true }
+            }
+        }
+    }
+    return @($set.Keys | Sort-Object)
+}
+
+function ConvertTo-SpoolfreeArchitecture {
+    <# Pure: a PROCESSOR_ARCHITECTURE value as 'x64', 'arm64' or 'x86' ($null when unknown). #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    switch -Regex ([string]$Value) {
+        '^(?i)(amd64|x64)$' { return 'x64' }
+        '^(?i)arm64$' { return 'arm64' }
+        '^(?i)(x86|i386)$' { return 'x86' }
+        default { return $null }
+    }
+}
+
+function Get-SpoolfreeOsArchitecture {
+    <#
+    .SYNOPSIS
+        The native architecture of Windows on this PC ('x64', 'arm64', 'x86'). Read from the machine environment in
+        the registry, not from this process: an emulated x64 process on ARM64 reports AMD64.
+    #>
+    $v = $null
+    try { $v = [string](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE } catch { }
+    $a = ConvertTo-SpoolfreeArchitecture $v
+    if ($a) { return $a }
+    $w = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $a = ConvertTo-SpoolfreeArchitecture $w
+    if ($a) { return $a }
+    return 'x64'
+}
+
+function Get-SpoolfreeArchitectureSupport {
+    <#
+    .SYNOPSIS
+        Pure: can a vendor driver be used on a PC of this architecture? 'supported', 'unsupported' or 'unknown'
+        (download it once and read its INF). Known architectures come from the manifest ($Vendor.Architectures) or
+        from this PC's record of the package ($Known). x64 PCs are always 'supported': the server only accepts
+        packages with x64 drivers.
+    #>
+    param([Parameter(Mandatory)]$Vendor, [Parameter(Mandatory)][string]$Architecture, [AllowNull()][AllowEmptyCollection()][string[]]$Known)
+    if ($Architecture -eq 'x64') { return 'supported' }
+    $list = @(Get-SpoolfreeProperty $Vendor 'Architectures' | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
+    if (-not $list.Count) { $list = @($Known | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() }) }
+    if (-not $list.Count) { return 'unknown' }
+    if ($list -contains $Architecture) { return 'supported' }
+    return 'unsupported'
+}
+
+function Get-SpoolfreeArchitectureMessage {
+    <# Pure: the report text for a package without a driver for this PC's architecture. #>
+    param([Parameter(Mandatory)]$Vendor, [Parameter(Mandatory)][string]$Architecture, [AllowNull()][AllowEmptyCollection()][string[]]$Supported)
+    $has = @($Supported | Where-Object { $_ })
+    $what = if ($has.Count) { " (it has $($has -join ', ') only)" } else { '' }
+    return "no $($Architecture.ToUpperInvariant()) driver in package '$($Vendor.PackageName)'$what; driverless queue used on this PC"
+}
+
+function ConvertTo-SpoolfreeDriverlessPrinter {
+    <#
+    .SYNOPSIS
+        Pure: a copy of a manifest printer without vendor driver and vendor fallback (driverMode 'driverless'), for a
+        PC that cannot use its package. The manifest printer is left as it was.
+    #>
+    param([Parameter(Mandatory)]$Printer)
+    $c = [pscustomobject]@{}
+    foreach ($p in $Printer.PSObject.Properties) {
+        if ($p.Name -eq 'driver' -or $p.Name -eq 'fallbackDriver') { continue }
+        $c | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force
+    }
+    $c | Add-Member -NotePropertyName driverMode -NotePropertyValue 'driverless' -Force
+    return $c
+}
+
+function Resolve-SpoolfreeArchitecturePrinter {
+    <#
+    .SYNOPSIS
+        The printer as a PC of this architecture can have it. A vendor printer (or a driverless printer's vendor
+        fallback) whose package has no driver for this architecture becomes driverless. Returns Printer and Skipped
+        (the vendor driver objects left out, each with Message), so the sync reports it.
+    .PARAMETER KnownArchitectures
+        Scriptblock: sha256 -> architectures this PC recorded for the package ($null when it never read it).
+    #>
+    param([Parameter(Mandatory)]$Printer, [Parameter(Mandatory)][string]$Architecture, [scriptblock]$KnownArchitectures = { param($s) $null })
+    $skipped = @()
+    $out = $Printer
+    foreach ($kind in 'driver', 'fallbackDriver') {
+        $v = if ($kind -eq 'driver') { Get-SpoolfreeVendorDriver $out } else { Get-SpoolfreeFallbackDriver $out }
+        if (-not $v) { continue }
+        $known = @(& $KnownArchitectures $v.Sha256 | Where-Object { $_ })
+        if ((Get-SpoolfreeArchitectureSupport -Vendor $v -Architecture $Architecture -Known $known) -ne 'unsupported') { continue }
+        $listed = @(Get-SpoolfreeProperty $v 'Architectures' | Where-Object { $_ })
+        $has = if ($listed.Count) { $listed } else { $known }
+        $skipped += [pscustomobject]@{ Kind = $kind; Vendor = $v; Message = (Get-SpoolfreeArchitectureMessage -Vendor $v -Architecture $Architecture -Supported $has) }
+        $out = ConvertTo-SpoolfreeDriverlessPrinter $out
+        break
+    }
+    return [pscustomobject]@{ Printer = $out; Skipped = $skipped }
+}
+
 function Get-SpoolfreeDriverState {
     <# The driver package this agent installed with that SHA-256 (registry), or $null. #>
     param([Parameter(Mandatory)][string]$Sha256)
@@ -1809,10 +1949,31 @@ function Get-SpoolfreeDriverState {
     # StrictMode-safe: a key without values (an interrupted earlier install) reads as "no driver names".
     $p = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
     return [pscustomobject]@{
-        DriverNames = @(Get-SpoolfreeProperty $p 'DriverNames' | Where-Object { $_ } | ForEach-Object { [string]$_ })
-        InstalledAt = [string](Get-SpoolfreeProperty $p 'InstalledAt')
-        Signer      = [string](Get-SpoolfreeProperty $p 'Signer')
+        DriverNames   = @(Get-SpoolfreeProperty $p 'DriverNames' | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        InstalledAt   = [string](Get-SpoolfreeProperty $p 'InstalledAt')
+        Signer        = [string](Get-SpoolfreeProperty $p 'Signer')
+        # 0.9.9: the architectures the package's INF supports, recorded when it was first read on this PC.
+        Architectures = @(Get-SpoolfreeProperty $p 'Architectures' | Where-Object { $_ } | ForEach-Object { [string]$_ })
     }
+}
+
+function Get-SpoolfreeDriverArchitectures {
+    <# 0.9.9: the architectures recorded for a package on this PC, or $null when it was never read here. #>
+    param([AllowNull()][AllowEmptyString()][string]$Sha256)
+    if (-not $Sha256) { return $null }
+    $s = Get-SpoolfreeDriverState -Sha256 $Sha256
+    $a = @(Get-SpoolfreeProperty $s 'Architectures' | Where-Object { $_ })
+    if (-not $a.Count) { return $null }
+    return $a
+}
+
+function Set-SpoolfreeDriverArchitectures {
+    <# 0.9.9: records the architectures a package's INF supports (so a PC that cannot use it never downloads it again). #>
+    param([Parameter(Mandatory)][string]$Sha256, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Architectures, [string]$Package = '')
+    $key = Join-Path $script:DriverRegistry $Sha256.ToLowerInvariant()
+    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+    New-ItemProperty -Path $key -Name Architectures -Value ([string[]]@($Architectures | Where-Object { $_ })) -PropertyType MultiString -Force | Out-Null
+    if ($Package) { New-ItemProperty -Path $key -Name Package -Value $Package -PropertyType String -Force | Out-Null }
 }
 
 function Set-SpoolfreeDriverState {
@@ -1852,6 +2013,18 @@ function Save-SpoolfreeDownload {
     } finally { $wc.Dispose() }
 }
 
+function Test-SpoolfreeZipDirectoryEntry {
+    <#
+    .SYNOPSIS
+        Pure (0.9.9): is this zip entry a directory? Its name ends with a separator, "/" or "\". Some packages (HP
+        Universal Print Driver zips) store "Drivers\Dot4\" with backslashes; before 0.9.9 such an entry was extracted
+        as a file named after a directory and ExtractToFile failed with "The directory name is invalid".
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    if (-not $Path) { return $false }
+    return ($Path.EndsWith('/') -or $Path.EndsWith('\'))
+}
+
 function Expand-SpoolfreeZip {
     <# Extracts a zip, refusing entries that would leave the destination or a total size above the limit. #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Destination)
@@ -1865,9 +2038,11 @@ function Expand-SpoolfreeZip {
         if ($total -gt $script:DriverPackageMaxBytes) { throw "The driver package expands to more than $($script:DriverPackageMaxBytes / 1GB) GB." }
         foreach ($e in $zip.Entries) {
             if (-not (Test-SpoolfreeZipEntryPath $e.FullName)) { throw "Unsafe path in the driver package: $($e.FullName)" }
-            $target = [IO.Path]::GetFullPath((Join-Path $root ($e.FullName -replace '/', '\')))
+            # 0.9.9: "/" and "\" are both separators (zips made on Windows may use either).
+            $rel = ($e.FullName -replace '/', '\').TrimEnd('\')
+            $target = [IO.Path]::GetFullPath((Join-Path $root $rel))
             if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe path in the driver package: $($e.FullName)" }
-            if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Path $target -Force | Out-Null; continue }
+            if (Test-SpoolfreeZipDirectoryEntry $e.FullName) { New-Item -ItemType Directory -Path $target -Force | Out-Null; continue }
             $dir = Split-Path $target -Parent
             if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
@@ -1888,12 +2063,20 @@ function Install-SpoolfreeVendorDriver {
         Makes the vendor driver available: 'present' when this package's driver is already installed by this agent,
         else downloads, verifies (SHA-256 + size from the signed manifest, catalog named by the INF, Authenticode
         status Valid), stages with pnputil /add-driver /install and runs Add-PrinterDriver. Returns 'installed'.
-        Throws on any failure; the staging directory is always removed.
+        Throws on any failure; the staging directory is always removed. 0.9.9: a package without a driver for this PC's
+        architecture (-Architecture, default: Windows' own) throws an error Test-SpoolfreeArchitectureError recognises,
+        before pnputil, and is not downloaded again once that is known.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Vendor, [Parameter(Mandatory)][string]$BaseUrl, [Parameter(Mandatory)][string]$Token)
+    param([Parameter(Mandatory)]$Vendor, [Parameter(Mandatory)][string]$BaseUrl, [Parameter(Mandatory)][string]$Token, [string]$Architecture)
     $state = Get-SpoolfreeDriverState -Sha256 $Vendor.Sha256
     if ($state -and (@($state.DriverNames) -contains $Vendor.DriverName) -and (Get-PrinterDriver -Name $Vendor.DriverName -ErrorAction SilentlyContinue)) { return 'present' }
+    $pcArch0 = if ($Architecture) { $Architecture } else { Get-SpoolfreeOsArchitecture }
+    $known0 = @(Get-SpoolfreeProperty $state 'Architectures' | Where-Object { $_ })
+    if ((Get-SpoolfreeArchitectureSupport -Vendor $Vendor -Architecture $pcArch0 -Known $known0) -eq 'unsupported') {
+        $listed = @(Get-SpoolfreeProperty $Vendor 'Architectures' | Where-Object { $_ })
+        throw ($script:ArchitectureErrorPrefix + (Get-SpoolfreeArchitectureMessage -Vendor $Vendor -Architecture $pcArch0 -Supported $(if ($listed.Count) { $listed } else { $known0 })))
+    }
     $staging = Join-Path $env:ProgramData 'Spoolfree\DriverStaging'
     if (-not (Test-Path $staging)) { New-SpoolfreeSystemDirectory -Path $staging | Out-Null }
     $work = New-SpoolfreeSystemDirectory -Path (Join-Path $staging ([guid]::NewGuid().ToString('N')))
@@ -1911,8 +2094,15 @@ function Install-SpoolfreeVendorDriver {
         $cat = Join-Path $dir ($Vendor.Catalog -replace '/', '\')
         if (-not (Test-Path -LiteralPath $inf -PathType Leaf)) { throw "The driver package has no $($Vendor.Inf)." }
         if (-not (Test-Path -LiteralPath $cat -PathType Leaf)) { throw "The driver package has no $($Vendor.Catalog)." }
-        $named = Get-SpoolfreeInfCatalog -Text (Get-Content -LiteralPath $inf -Raw)
+        $infText = Get-Content -LiteralPath $inf -Raw
+        $named = Get-SpoolfreeInfCatalog -Text $infText
         if (-not $named -or (Split-Path $named -Leaf) -ne (Split-Path $cat -Leaf)) { throw "$($Vendor.Inf) does not name the catalog $($Vendor.Catalog) (CatalogFile: '$named')." }
+        # 0.9.9: a package without a driver for this PC's architecture is recorded once and never downloaded again here.
+        $archs = @(Get-SpoolfreeInfArchitectures -Text $infText)
+        if ($archs.Count) { try { Set-SpoolfreeDriverArchitectures -Sha256 $Vendor.Sha256 -Architectures $archs -Package $Vendor.PackageName } catch { } }
+        if ($archs.Count -and $pcArch0 -ne 'x64' -and $archs -notcontains $pcArch0) {
+            throw ($script:ArchitectureErrorPrefix + (Get-SpoolfreeArchitectureMessage -Vendor $Vendor -Architecture $pcArch0 -Supported $archs))
+        }
         $sig = Get-AuthenticodeSignature -LiteralPath $cat
         if ([string]$sig.Status -ne 'Valid') { throw "Catalog $($Vendor.Catalog) signature is $($sig.Status) ($($sig.StatusMessage)); refusing the driver." }
         $signer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
@@ -2243,7 +2433,133 @@ function Remove-SpoolfreeQueue {
     $q = Get-SpoolfreeQueueByName -Name $Name
     if (-not $q) { throw "Queue '$Name' was not found." }
     Remove-Printer -InputObject $q -ErrorAction Stop
-    if (Get-SpoolfreeQueueByName -Name $Name) { throw "Queue '$Name' is still there after Remove-Printer." }
+    $still = Get-SpoolfreeQueueByName -Name $Name
+    if ($still) {
+        # 0.9.9: Windows keeps a queue with jobs as "pending deletion" until they are gone: say which jobs hold it.
+        $jobs = @(Get-SpoolfreeQueueJobs -Name $Name)
+        if ($jobs.Count -or (Test-SpoolfreeQueuePendingDeletion $still)) { throw (Get-SpoolfreeStuckQueueMessage -Name $Name -Jobs $jobs -Now ([datetime]::UtcNow)) }
+        throw "Queue '$Name' is still there after Remove-Printer."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Stuck jobs (0.9.9). A queue Spoolfree removes (the old queue of a switch, a removed printer) stays "pending deletion"
+# while it has jobs; a job the spooler is stuck on ("Error, Deleting") keeps it there until the Print Spooler restarts.
+# Spoolfree reports such queues with their jobs and never deletes jobs or restarts the spooler itself: Remove-PrintJob
+# does not clear a job the spooler is stuck on, a spooler restart interrupts every other job on the PC, and a job that
+# only waits for an offline printer is a user's document that still prints when the printer is back.
+# ---------------------------------------------------------------------------
+
+function Test-SpoolfreeQueuePendingDeletion {
+    <# Pure: is the queue (Get-Printer object) marked "pending deletion"? PrinterStatus is a flag list ("PendingDeletion, NoToner"). #>
+    param($Queue)
+    if ($null -eq $Queue) { return $false }
+    return ([string](Get-SpoolfreeProperty $Queue 'PrinterStatus')) -match 'PendingDeletion'
+}
+
+function Get-SpoolfreeQueueJobs {
+    <# The jobs of a queue (Id, Status, Submitted as UTC, Document), or @() when it has none or they cannot be read. #>
+    param([Parameter(Mandatory)][string]$Name)
+    $q = Get-SpoolfreeQueueByName -Name $Name
+    if (-not $q) { return @() }
+    $list = foreach ($j in @(Get-PrintJob -PrinterObject $q -ErrorAction SilentlyContinue)) {
+        $t = $null
+        try { if ($j.SubmittedTime) { $t = ([datetime]$j.SubmittedTime).ToUniversalTime() } } catch { }
+        [pscustomobject]@{ Id = [int]$j.Id; Status = [string]$j.JobStatus; Submitted = $t; Document = [string]$j.DocumentName }
+    }
+    return @($list)
+}
+
+function Get-SpoolfreeStuckQueueMessage {
+    <# Pure: the report text for a queue Windows keeps because of jobs: how many, the oldest (age, status). No document names. #>
+    param([Parameter(Mandatory)][string]$Name, [AllowEmptyCollection()][object[]]$Jobs = @(), [datetime]$Now = [datetime]::UtcNow)
+    $jobs = @($Jobs | Where-Object { $_ })
+    if (-not $jobs.Count) { return "Queue '$Name' is pending deletion: Windows removes it once its jobs are gone (none listed); restart the Print Spooler on this PC to finish." }
+    $dated = @($jobs | Where-Object { $_.Submitted } | Sort-Object Submitted)
+    $oldest = if ($dated.Count) { $dated[0] } else { $jobs[0] }
+    $age = ''
+    if ($oldest.Submitted) {
+        $h = [math]::Floor(($Now - [datetime]$oldest.Submitted).TotalHours)
+        $age = if ($h -ge 48) { ", oldest since {0:yyyy-MM-dd HH:mm}Z ({1} days)" -f $oldest.Submitted, [math]::Floor($h / 24) } else { ", oldest since {0:yyyy-MM-dd HH:mm}Z ({1} h)" -f $oldest.Submitted, $h }
+    }
+    $status = if ($oldest.Status) { ", status '$($oldest.Status)'" } else { '' }
+    return ("Queue '{0}' cannot be removed: {1} stuck job(s){2}{3}. Spoolfree does not delete print jobs; clear them (restart the Print Spooler on this PC) and the next sync finishes." -f $Name, $jobs.Count, $age, $status)
+}
+
+function Get-SpoolfreeLeftoverSwitchQueues {
+    <#
+    .SYNOPSIS
+        Pure (0.9.9): temporary "<name> (Spoolfree)" queues of make-before-break switches that can go: the queue
+        "<name>" exists and is not pending deletion, <name> is one of $Names (the manifest's printers) and the temporary
+        queue carries the Spoolfree comment. A temporary queue whose final queue is missing or pending deletion is the
+        working queue and stays.
+    .PARAMETER Queues
+        Get-Printer objects (Name, Comment, PrinterStatus).
+    #>
+    param([AllowEmptyCollection()][object[]]$Queues = @(), [AllowEmptyCollection()][string[]]$Names = @())
+    $byName = @{}
+    foreach ($q in @($Queues | Where-Object { $_ })) { $byName[([string]$q.Name).ToLowerInvariant()] = $q }
+    $out = @()
+    foreach ($n in @($Names | Where-Object { $_ } | Select-Object -Unique)) {
+        $tmp = $byName[(Get-SpoolfreeSwitchQueueName $n).ToLowerInvariant()]
+        $final = $byName[$n.ToLowerInvariant()]
+        if (-not $tmp -or -not $final) { continue }
+        if (-not ([string](Get-SpoolfreeProperty $tmp 'Comment')).StartsWith($script:CommentPrefix)) { continue }
+        if (Test-SpoolfreeQueuePendingDeletion $final) { continue }
+        $out += [string]$tmp.Name
+    }
+    return $out
+}
+
+# ---------------------------------------------------------------------------
+# Print Spooler (0.9.9). With the spooler stopped, every queue call fails ("The spooler service is not reachable") and a
+# sync used to report a cascade of misleading errors (legacy check "Queues is null", vendor driver failures). The sync
+# now checks the spooler first: stopped with start type Automatic -> one Start-Service try; still not running or not
+# answering -> one error, the queue work is skipped (self-update and the report still run).
+# ---------------------------------------------------------------------------
+
+function Get-SpoolfreeSpoolerMessage {
+    <# Pure: the report text for a spooler that is not usable. #>
+    param([AllowNull()][AllowEmptyString()][string]$Status, [AllowNull()][AllowEmptyString()][string]$StartType, [AllowNull()][AllowEmptyString()][string]$StartError, [AllowNull()][AllowEmptyString()][string]$QueryError)
+    if (-not $Status) { return 'Print Spooler service not found on this PC; printers were not synced.' }
+    if ($Status -eq 'Running') {
+        return "Print Spooler is running but not reachable ($QueryError); printers were not synced."
+    }
+    $what = if ($StartType -eq 'Disabled') { 'disabled' } else { ([string]$Status).ToLowerInvariant() }
+    $tried = if ($StartError) { "; starting it failed: $StartError" } elseif ($StartType -eq 'Automatic') { '' } else { " (start type $StartType, not started by Spoolfree)" }
+    return "Print Spooler is $what$tried; printers were not synced (nobody can print on this PC until it runs)."
+}
+
+function Get-SpoolfreeSpoolerState {
+    <#
+    .SYNOPSIS
+        Is the Print Spooler usable? Returns Ok, Started (this call started it) and Message (when not Ok). A stopped
+        spooler with start type Automatic is started once (up to 30 s); Manual or Disabled ones are left alone.
+    #>
+    [CmdletBinding()]
+    param([switch]$NoStart)
+    $svc = Get-Service -Name Spooler -ErrorAction SilentlyContinue
+    if (-not $svc) { return [pscustomobject]@{ Ok = $false; Started = $false; Message = (Get-SpoolfreeSpoolerMessage -Status '') } }
+    $startType = [string]$svc.StartType
+    $started = $false
+    $startError = $null
+    if ([string]$svc.Status -ne 'Running') {
+        if ($startType -eq 'Automatic' -and -not $NoStart) {
+            try {
+                Start-Service -Name Spooler -ErrorAction Stop
+                $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+                $started = $true
+            } catch { $startError = $_.Exception.Message }
+            $svc.Refresh()
+        }
+        if ([string]$svc.Status -ne 'Running') {
+            if (-not $startError -and $startType -eq 'Automatic' -and -not $NoStart) { $startError = "still $([string]$svc.Status) after 30 s" }
+            return [pscustomobject]@{ Ok = $false; Started = $false; Message = (Get-SpoolfreeSpoolerMessage -Status ([string]$svc.Status) -StartType $startType -StartError $startError) }
+        }
+    }
+    try { $null = @(Get-Printer -ErrorAction Stop) }
+    catch { return [pscustomobject]@{ Ok = $false; Started = $started; Message = (Get-SpoolfreeSpoolerMessage -Status 'Running' -QueryError $_.Exception.Message) } }
+    return [pscustomobject]@{ Ok = $true; Started = $started; Message = $null }
 }
 
 function Get-SpoolfreeStaleAssociationKeys {

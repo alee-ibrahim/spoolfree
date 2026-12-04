@@ -71,6 +71,7 @@ export async function inspectDriverPackage(src: ZipSource): Promise<PackageInspe
       provider: parsed.provider,
       manufacturers: parsed.manufacturers,
       models: parsed.models,
+      architectures: parsed.architectures,
     });
     for (const m of parsed.manufacturers) if (!manufacturers.includes(m)) manufacturers.push(m);
     provider ??= parsed.provider;
@@ -81,6 +82,17 @@ export async function inspectDriverPackage(src: ZipSource): Promise<PackageInspe
     );
   }
   return { infs, manufacturer: manufacturers[0] ?? provider, notes };
+}
+
+/**
+ * 0.9.9: the architectures a package has drivers for, as stored in driver_packages.architecture ("x64",
+ * "x64,arm64"): every architecture any of its printer INFs supports, x64 always (required at upload).
+ */
+export function packageArchitectures(infs: DriverInf[]): string {
+  const set = new Set<string>(["x64"]);
+  for (const i of infs) for (const a of i.architectures ?? []) set.add(a);
+  const order = ["x64", "arm64", "x86"];
+  return [...set].sort((a, b) => order.indexOf(a) - order.indexOf(b)).join(",");
 }
 
 /** The INF that defines driverName (case-insensitive), or null. */

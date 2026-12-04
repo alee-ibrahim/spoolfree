@@ -107,6 +107,22 @@ without the printer. Under Windows Protected Print Mode vendor drivers are not a
 
 Details: [docs/drivers.md](drivers.md#what-the-agent-does-agents-07).
 
+**ARM64 PCs (0.9.9).** A printer driver must be native to the PC: on an ARM64 PC, an amd64-only package stages with
+pnputil and then `Add-PrinterDriver` fails with *"The specified driver does not exist in the driver store"*. The agent
+compares the PC's architecture (Windows' own, from the registry) with the architectures the package's INF has models
+for (`[Manufacturer]` decorations: `NTamd64` → x64, `NTarm64` → arm64, `NTx86` → x86). They come from the manifest
+(`driver.architectures`, packages uploaded to a 0.9.9+ server) or, for older packages, from the INF itself the first
+time the PC downloads the package; the PC records them under `HKLM:\SOFTWARE\Spoolfree\Drivers\<sha256>`
+(`Architectures`) and never downloads that package again. A printer whose package has no driver for the PC stays
+driverless there (vendor mode and vendor fallback alike), with no error: the report has a `drivers[]` entry with status
+`arch-unsupported` (*"no ARM64 driver in package '…' (it has x64 only); driverless queue used on this PC"*), shown on
+the Agents page. x64 PCs are unchanged.
+
+**Zip packages with `\` separators (0.9.9).** Some packages (the HP Universal Print Driver zip) store directory entries
+as `Drivers\Dot4\` with backslashes. Agents before 0.9.9 treated those as files and every install failed with
+*"The directory name is invalid"* (or *"The filename, directory name, or volume label syntax is incorrect"*). Both `/`
+and `\` are now separators, with the same checks against paths that leave the staging folder.
+
 ### Per-PC vendor fallback (0.8.1)
 
 A driverless printer can carry a **vendor fallback** package in the manifest (`fallbackDriver`, the same fields as
@@ -579,6 +595,36 @@ The default becomes the queue's final name, never the temporary `<name> (Spoolfr
 switch creates and then renames. A user left on such a temporary queue by an older agent is moved to `<name>` at the
 next sync (if logged on) or the next logon. A switch that fails keeps the old queue, so nothing changes for its users.
 Users who are not logged on get their default back at their next logon, as before.
+
+## Leftover temporary queues and stuck jobs (0.9.9)
+
+**Leftover `<name> (Spoolfree)` queues.** A make-before-break switch creates `<name> (Spoolfree)`, removes `<name>` and
+renames the new queue. A switch that was interrupted, or an older agent, could leave the temporary queue behind. Every
+sync now removes a temporary queue that carries the Spoolfree comment when `<name>` is a printer in the manifest and its
+queue exists and is not pending deletion. A temporary queue with jobs stays until they are done. Users whose default was
+the temporary queue get `<name>` (see above). A temporary queue whose `<name>` is missing or pending deletion is the
+working queue and is kept; when `<name>` is missing the next sync removes it just before it creates `<name>`.
+
+**Stuck jobs.** Windows keeps a queue that still has jobs as *pending deletion* until they are gone, and a job the
+spooler is stuck on (status *Error, Deleting*) keeps it there until the Print Spooler restarts. The old queue of a switch
+then cannot be removed. The agent reports it once per sync, with the job count, the oldest job's age and its status
+(never the document name), for example:
+*"Queue '…' cannot be removed: 1 stuck job(s), oldest since 2026-12-02 11:54Z (46 h), status 'Error, Deleting, Complete,
+Retained'. Spoolfree does not delete print jobs; clear them (restart the Print Spooler on this PC) and the next sync
+finishes."* While it waits, the new `<name> (Spoolfree)` queue stays in use and is not created again at every sync.
+
+Spoolfree never deletes jobs or restarts the spooler on its own, even for old jobs. This is deliberate: `Remove-PrintJob`
+does not clear a job the spooler is stuck on (it needs a spooler restart); a spooler restart interrupts every other job
+on the PC; and a job that only waits for an offline printer is a user's document that still prints once the printer is
+back. IT clears it (back up the `.SPL` file if needed, restart the Print Spooler), and the next sync finishes the switch.
+
+## Print Spooler stopped (0.9.9)
+
+The sync checks the Print Spooler before it touches any queue. A stopped spooler whose start type is **Automatic** is
+started once (up to 30 s; logged). A spooler that is still stopped, is Manual or Disabled, or is running but does not
+answer gives one error, for example *"Print Spooler is stopped; starting it failed: …; printers were not synced (nobody
+can print on this PC until it runs)."*, and the rest of the sync is skipped. Before 0.9.9 such a sync reported a cascade
+of misleading errors (legacy takeover *"Queues is null"*, vendor driver failures). Self-update and the report still run.
 
 ## Default duplex
 
