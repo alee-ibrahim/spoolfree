@@ -2462,7 +2462,9 @@ function Get-SpoolfreeQueueJobs {
     param([Parameter(Mandatory)][string]$Name)
     $q = Get-SpoolfreeQueueByName -Name $Name
     if (-not $q) { return @() }
-    $list = foreach ($j in @(Get-PrintJob -PrinterObject $q -ErrorAction SilentlyContinue)) {
+    $raw = @()
+    try { $raw = @(Get-PrintJob -PrinterObject $q -ErrorAction Stop) } catch { return @() }
+    $list = foreach ($j in $raw) {
         $t = $null
         try { if ($j.SubmittedTime) { $t = ([datetime]$j.SubmittedTime).ToUniversalTime() } } catch { }
         [pscustomobject]@{ Id = [int]$j.Id; Status = [string]$j.JobStatus; Submitted = $t; Document = [string]$j.DocumentName }

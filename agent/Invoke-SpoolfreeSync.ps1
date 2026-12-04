@@ -183,7 +183,7 @@ if (-not $spooler.Ok) {
         } catch { Write-Log $_.Exception.Message }
     }
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-    $report = [ordered]@{
+    $spoolerReport = [ordered]@{
         agentVersion   = Get-SpoolfreeAgentVersion
         osVersion      = $(if ($os) { "$($os.Caption) ($($os.BuildNumber))" } else { [Environment]::OSVersion.VersionString })
         manifestSerial = [string]$manifest.serial
@@ -195,7 +195,7 @@ if (-not $spooler.Ok) {
         update         = $(try { Get-SpoolfreeUpdateReport } catch { [ordered]@{ state = 'current' } })
         durationMs     = [int]((Get-Date) - $started).TotalMilliseconds
     }
-    try { Invoke-SpoolfreeHttp -Uri "$base/api/agent/report" -Method POST -Token $cfg.MachineToken -Body $report | Out-Null } catch { Write-Log "Report failed: $($_.Exception.Message)" }
+    try { Invoke-SpoolfreeHttp -Uri "$base/api/agent/report" -Method POST -Token $cfg.MachineToken -Body $spoolerReport | Out-Null } catch { Write-Log "Report failed: $($_.Exception.Message)" }
     Write-Log 'Done: sync skipped (Print Spooler not usable).'
     exit 1
 }
