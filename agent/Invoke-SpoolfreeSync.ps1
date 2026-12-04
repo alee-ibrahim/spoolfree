@@ -541,7 +541,7 @@ foreach ($step in $plan) {
                 if ((Get-SpoolfreeProperty $step 'MakeBeforeBreak') -and (Get-SpoolfreeQueueByName -Name $step.Name)) { Switch-SyncQueue $step }
                 else {
                     if (Get-SpoolfreeQueueByName -Name $step.Name) { Uninstall-SpoolfreePrinter -Name $step.Name }
-                    else { Remove-LeftoverSwitchQueue ([string]$step.Name) }
+                    else { [void](Remove-LeftoverSwitchQueue ([string]$step.Name)) }
                     Install-SyncStep $step
                 }
             }
