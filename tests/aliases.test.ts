@@ -3,6 +3,7 @@ import { aliasKey, aliasList, manifestAliases, splitAliases } from "@/lib/aliase
 import { exportCsv, exportYaml, parseInput, plan, type CurrentState } from "@/lib/bulk";
 import { buildManifest, type ManifestPrinterInput } from "@/lib/manifest";
 import { resolvePrinters } from "@/lib/resolve";
+import { printerRow as basePrinterRow } from "./helpers/printer-row";
 
 describe("legacy aliases", () => {
   it("splits, trims and de-duplicates case-insensitively (.local optional)", () => {
@@ -37,44 +38,7 @@ describe("legacy aliases", () => {
 });
 
 describe("bulk CLI: aliases and IPP path", () => {
-  const row = (over: Partial<CurrentState["printers"][number]> = {}): CurrentState["printers"][number] => ({
-    id: "p1",
-    name: "IT Printer",
-    host: "192.0.2.13",
-    port: 631,
-    ippPath: "/ipp/printer",
-    ippPathAuto: true,
-    useTls: false,
-    location: null,
-    model: null,
-    notes: null,
-    revision: 1,
-    legacyTakeover: "dry-run",
-    legacyShares: [],
-    legacyAliases: ["OLD-PRN-OFFICE2"],
-    defaultSides: "auto",
-    deviceUuid: null,
-    driverMode: "auto",
-    driverPackageId: null,
-    driverName: null,
-    vendorProtocol: "raw9100",
-    lprQueue: null,
-    autoVendorReason: null,
-    autoVendorAt: null,
-    deviceId: null,
-    speedSamples: [],
-    speedCheckedAt: null,
-    jobsUnsupportedRevision: null,
-    jobsUnsupportedReason: null,
-    macAddresses: [],
-    extraUuids: [],
-    identityCheckedAt: null,
-    lastTestAt: null,
-    lastTest: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-    ...over,
-  });
+  const row = (over: Partial<CurrentState["printers"][number]> = {}): CurrentState["printers"][number] => basePrinterRow({ name: "IT Printer", host: "192.0.2.13", ippPath: "/ipp/printer", legacyTakeover: "dry-run", legacyAliases: ["OLD-PRN-OFFICE2"], ...over });
 
   it("imports aliases from YAML and CSV", () => {
     const [y] = parseInput("- {name: IT Printer, host: 192.0.2.13, legacyAliases: [OLD-PRN-OFFICE2, old-it]}\n", "yaml");

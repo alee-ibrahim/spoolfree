@@ -85,6 +85,20 @@
       "when": 1795445201807,
       "tag": "0012_printer_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1796321179067,
+      "tag": "0013_inventory_api",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796321189566,
+      "tag": "0014_inventory_change_triggers",
+      "breakpoints": true
     }
   ]
 }

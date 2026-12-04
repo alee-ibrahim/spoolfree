@@ -41,6 +41,7 @@ Spoolfree gives each Windows PC local, machine-wide **driverless IPP queues** th
 | **Print analytics** | Opt-in. Jobs from each PC's print log and printer page counters: pages over time; top users, PCs, printers and OUs; pages not sent from PCs; unmanaged queues; a job log with CSV export. [Privacy notes](docs/analytics.md#privacy). |
 | **Phone-friendly** | Bottom navigation, cards instead of tables, 44 px touch targets, light and dark themes. |
 | **Test print** | One page from the Printers or Agents page: **direct** from the server over IPP (PWG raster, URF or PDF, mono, one-sided) with the job followed to "printed", or **from a PC** through its Spoolfree queue and driver (a signed, single-use, expiring command), shown as queued → sent → printed / failed. One per printer per minute; audit-logged. [docs/agent.md](docs/agent.md#test-print-commands). |
+| **Inventory API** | Read-only `GET /api/v1/printers` for other internal apps (asset inventory, CMDB): make, model, serial number, MACs, address, OUs, status and page counter, paged and filterable by `updatedSince`. Admins create revocable `inventory:read` tokens on the **API tokens** page. [docs/inventory-api.md](docs/inventory-api.md). |
 | **Ops** | Audit log of every admin change, Prometheus `/metrics`, `/healthz`. |
 
 ## Screenshots

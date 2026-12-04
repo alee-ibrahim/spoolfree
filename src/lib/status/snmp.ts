@@ -12,6 +12,8 @@ export const OID = {
   suppliesMaxCapacity: "1.3.6.1.2.1.43.11.1.1.8.1",
   suppliesLevel: "1.3.6.1.2.1.43.11.1.1.9.1",
   ifPhysAddress: "1.3.6.1.2.1.2.2.1.6",
+  /** Printer-MIB prtGeneralSerialNumber of the first printer (0.9.7). */
+  prtGeneralSerialNumber: "1.3.6.1.2.1.43.5.1.1.17.1",
 } as const;
 
 const ERROR_BITS: [number, string][] = [
@@ -139,12 +141,28 @@ export async function snmpStatus(
   }
 }
 
-/** Raw ifPhysAddress values of the printer's interfaces (IF-MIB); callers validate them (normalizeMac). */
-export async function snmpPhysAddresses(host: string, community: string, timeoutMs: number): Promise<Buffer[]> {
-  const session = snmp.createSession(host, community, { version: snmp.Version2c, timeout: timeoutMs, retries: 1 });
+/**
+ * The identity lookup's SNMP part, in one session: the raw ifPhysAddress values of the printer's interfaces (IF-MIB;
+ * null when the walk failed) and the raw prtGeneralSerialNumber (0.9.7; undefined when the GET failed, null when the
+ * device has no such object). Callers validate both (normalizeMac, cleanSerial).
+ */
+export async function snmpIdentity(
+  host: string,
+  community: string,
+  timeoutMs: number,
+  /** For tests: a session-like object instead of a real SNMP session. */
+  makeSession: () => snmp.Session = () => snmp.createSession(host, community, { version: snmp.Version2c, timeout: timeoutMs, retries: 1 }),
+): Promise<{ macs: Buffer[] | null; serial: Buffer | string | null | undefined }> {
+  const session = makeSession();
   try {
-    const vbs = await snmpWalk(session, OID.ifPhysAddress);
-    return vbs.map((vb) => vb.value).filter((v): v is Buffer => Buffer.isBuffer(v));
+    const macs = await snmpWalk(session, OID.ifPhysAddress)
+      .then((vbs) => vbs.map((vb) => vb.value).filter((v): v is Buffer => Buffer.isBuffer(v)))
+      .catch(() => null);
+    // Asked even when the walk failed: some devices time out on GetBulk but answer GETs (see snmpStatus).
+    const serial = await snmpGet(session, [OID.prtGeneralSerialNumber])
+      .then(([vb]) => (vb && (Buffer.isBuffer(vb.value) || typeof vb.value === "string") ? (vb.value as Buffer | string) : null))
+      .catch(() => undefined);
+    return { macs, serial };
   } finally {
     session.close();
   }

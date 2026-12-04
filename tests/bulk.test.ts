@@ -1,5 +1,6 @@
 import { describe as group, expect, it } from "vitest";
 import { describe, exportCsv, exportYaml, parseCsv, parseInput, plan, type CurrentState } from "@/lib/bulk";
+import { printerRow as basePrinterRow } from "./helpers/printer-row";
 
 const OU_A = "OU=Admin,OU=Workstations,DC=example,DC=org";
 const OU_B = "OU=Lab,OU=Workstations,DC=example,DC=org";
@@ -21,44 +22,7 @@ printers:
 `;
 
 function printerRow(over: Partial<CurrentState["printers"][number]> = {}): CurrentState["printers"][number] {
-  return {
-    id: "p1",
-    name: "Staff Room Copier",
-    host: "192.0.2.10",
-    port: 631,
-    ippPath: "/ipp/print",
-    ippPathAuto: true,
-    useTls: false,
-    location: "Block A",
-    model: null,
-    notes: null,
-    revision: 3,
-    legacyTakeover: "dry-run",
-    legacyShares: ["StaffRoom", "StaffRoom2"],
-    defaultSides: "two-sided-long-edge",
-    legacyAliases: [],
-    deviceUuid: null,
-    driverMode: "auto",
-    driverPackageId: null,
-    driverName: null,
-    vendorProtocol: "raw9100",
-    lprQueue: null,
-    autoVendorReason: null,
-    autoVendorAt: null,
-    deviceId: null,
-    speedSamples: [],
-    speedCheckedAt: null,
-    jobsUnsupportedRevision: null,
-    jobsUnsupportedReason: null,
-    macAddresses: [],
-    extraUuids: [],
-    identityCheckedAt: null,
-    lastTestAt: null,
-    lastTest: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-    ...over,
-  };
+  return basePrinterRow({ location: "Block A", revision: 3, legacyTakeover: "dry-run", legacyShares: ["StaffRoom", "StaffRoom2"], defaultSides: "two-sided-long-edge", ...over });
 }
 
 group("bulk import parsing", () => {

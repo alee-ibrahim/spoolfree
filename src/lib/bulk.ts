@@ -630,7 +630,7 @@ export async function apply(steps: Step[], actor = "cli"): Promise<void> {
             // A new driver mode starts auto mode's decision over (no sticky vendor decision).
             ...("driverMode" in s.changes ? { autoVendorReason: null, autoVendorAt: null } : {}),
             // A new endpoint may be another device: its printer-uuid/MACs are read again by Test or the poller.
-            ...(s.bumpRevision ? { revision: before.revision + 1, deviceUuid: null, macAddresses: [], extraUuids: [], identityCheckedAt: null } : {}),
+            ...(s.bumpRevision ? { revision: before.revision + 1, deviceUuid: null, macAddresses: [], extraUuids: [], identityCheckedAt: null, serialNumber: null, serialNumberSource: null } : {}),
           })
           .where(eqId(s.id));
         await audit("printer.update", "printer", s.id, { changes: s.changes, source: "bulk import" });

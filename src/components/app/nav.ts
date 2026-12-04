@@ -2,6 +2,7 @@ import {
   ActivityIcon,
   ChartColumnIcon,
   FolderTreeIcon,
+  KeyRoundIcon,
   MonitorSmartphoneIcon,
   PackageIcon,
   PrinterIcon,
@@ -40,7 +41,10 @@ export const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   },
   {
     label: "Admin",
-    items: [{ href: "/audit", label: "Audit log", icon: ScrollTextIcon }],
+    items: [
+      { href: "/audit", label: "Audit log", icon: ScrollTextIcon },
+      { href: "/api-tokens", label: "API tokens", icon: KeyRoundIcon },
+    ],
   },
 ];
 

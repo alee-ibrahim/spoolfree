@@ -62,8 +62,9 @@ export async function runPrinterTest(actor: string, p: typeof schema.printers.$i
       .where(eq(schema.printers.id, p.id));
     if (sticky) await audit(actor, "printer.driver_auto", p.id, { mode: "vendor", reason: sticky, source: "test" });
     if (changed) await audit(actor, "printer.ipp_path_detected", p.id, { before: p.ippPath, after: found.path, version: found.version });
-    // printer-uuid and MAC addresses go into the manifest for legacy queue matching on PCs.
-    await refreshIdentity({ ...p, ippPath: found.path }, { uuid: check.uuid, model: check.model }).catch(() => undefined);
+    // printer-uuid and MAC addresses go into the manifest for legacy queue matching on PCs (and, with the serial, the
+    // inventory API).
+    await refreshIdentity({ ...p, ippPath: found.path }, { uuid: check.uuid, model: check.model, deviceId: check.deviceId ?? null }).catch(() => undefined);
   } catch (e) {
     const tried = e instanceof IppDetectError ? e.tried : [];
     result = {

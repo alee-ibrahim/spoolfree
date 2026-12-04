@@ -7,6 +7,7 @@ import { autoSettings } from "../config";
 import { mergeSpeedSamples, newStickyReason } from "../drivers/auto";
 import { eq } from "drizzle-orm";
 import { lowMarkers, needsAttention, offlineStatus, printerUri, STATUS_ATTRIBUTES, statusFromIpp, type PrinterStatus } from "../ipp/interpret";
+import { statusChangedAt } from "../inventory/changes";
 import { identityDue, refreshIdentity } from "./identity";
 import { jobsDue, pollPrinterJobs, purgePrinterJobs } from "./jobs";
 import { snmpStatus } from "./snmp";
@@ -97,6 +98,8 @@ export async function pollAll(): Promise<number> {
       stateMessage: s.stateMessage,
       markers: s.markers,
       pageCount: s.pageCount ?? prev?.pageCount ?? null,
+      // 0.9.7: when the counter above was actually read (the inventory API reports it with the count).
+      pageCountAt: s.pageCount !== null ? now : (prev?.pageCountAt ?? null),
       // Unlike the page counter, a queue length goes stale at once: unknown this poll means unknown.
       queuedJobs: s.queuedJobs,
       source: s.source,
@@ -104,6 +107,8 @@ export async function pollAll(): Promise<number> {
       lastPolledAt: now,
       lastSeen: s.online ? now : (prev?.lastSeen ?? null),
       alertKey: key,
+      // 0.9.7 inventory API: online, state or reasons changed (not the counter or the poll times).
+      changedAt: statusChangedAt(prev, s, now),
     };
     await d.insert(schema.printerStatus).values({ printerId: p.id, ...values }).onConflictDoUpdate({ target: schema.printerStatus.printerId, set: values });
     if (prev && (prev.alertKey ?? null) !== key) await sendWebhook(p, s, key, prev.alertKey ?? null);

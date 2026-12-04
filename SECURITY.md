@@ -16,6 +16,7 @@ Please report vulnerabilities privately using GitHub's **"Report a vulnerability
 | Admin session | Browser cookie (Auth.js JWT, encrypted with `AUTH_SECRET`) | Full control of printer policy. |
 | LDAP bind password | Server secret (in snapshot mode: only the adsync sidecar) | Read access to the directory (the same as any domain user). |
 | Directory sync token | Server secret `DIRECTORY_SYNC_TOKEN` (snapshot mode) | Attacker who can also reach `/api/internal/directory-snapshot` could replace the directory snapshot: move computers between OUs (other printers) or mark them disabled. Keep the path off the ingress. |
+| Inventory API token (0.9.7+) | The consuming app; only its SHA-256 in `api_tokens` | Read the printer inventory (names, addresses, models, serials, MACs, OU assignments, status). Nothing else: no jobs, users, agents or admin. |
 
 ### Trust boundaries and controls
 
@@ -90,7 +91,7 @@ Printer lists are low-sensitivity, so the residual risk of the shared enrollment
 - `/api/internal/directory-snapshot` answers 404 unless `DIRECTORY_MODE=snapshot`, 503 when `DIRECTORY_SYNC_TOKEN` is unset or shorter than 32 characters, and 401 without the exact bearer token. Snapshots of another base DN, with objects outside it, duplicates or no computers are rejected.
 - No secrets in images. `*_FILE` variants are available for secrets mounted as files.
 - `/metrics` can require a bearer token (`METRICS_TOKEN`).
-- Admin-only routes are not reachable without a session (also `/api/admin/drivers`, the driver package upload, which in addition requires a custom header so that other sites cannot post to it with an admin's cookie). `/api/agent/*`, `/api/internal/*` (sync token), `/healthz` and `/metrics` are the only unauthenticated-by-session endpoints.
+- Admin-only routes are not reachable without a session (also `/api/admin/drivers`, the driver package upload, which in addition requires a custom header so that other sites cannot post to it with an admin's cookie). `/api/agent/*`, `/api/internal/*` (sync token), `/api/v1/*` (inventory API tokens; `/api/v1/openapi.json` is public and holds no data), `/healthz` and `/metrics` are the only unauthenticated-by-session endpoints.
 
 ### Key rotation
 
@@ -222,3 +223,29 @@ print through its Spoolfree queue).
   could make other PCs treat a queue for that UUID as a legacy copy of the printer. Limits: only well-formed UUIDs, never
   one another printer already has, at most 8 per printer, each `printer.uuid_learned` audit row names the PC, and they
   are cleared when the printer's endpoint or IPP `printer-uuid` changes. Revoke the PC's agent if that happens.
+
+### Printer inventory API (0.9.7+)
+
+`GET /api/v1/printers` and `GET /api/v1/printers/{id}` give other internal apps a read-only list of printers. See
+[docs/inventory-api.md](docs/inventory-api.md).
+
+- **Who creates tokens.** Only admins, on the API tokens page (server actions that call `requireAdmin()`). Each create
+  and revoke writes an audit row (`api_token.create`, `api_token.revoke`) with the admin, the token's name and its
+  visible prefix, never the token.
+- **Token handling.** 32 random bytes, base64url, with an `sfi_` prefix (so secret scanners and people recognise it).
+  Shown once; only its SHA-256 is stored, as for agent machine tokens. Revoking takes effect on the next request. Tokens
+  do not expire on their own: revoke the ones you no longer use (the page shows when and from where each was last
+  used).
+- **What a token can do.** Exactly one scope exists, `inventory:read`, and only the `/api/v1/printers` routes check
+  it. Agent routes look tokens up in `agents`, the directory sync route compares `DIRECTORY_SYNC_TOKEN`, `/metrics`
+  compares `METRICS_TOKEN`, and admin pages need a session, so an API token opens none of them. A missing scope gives
+  403.
+- **What the API shows.** Printer name, endpoint, location, model, IEEE 1284 device ID, serial number, MACs, printer
+  UUID, assigned OU DNs, the number of per-PC overrides, status and page counter. It never shows print jobs,
+  document names, user names, PC names, analytics, driver packages, notes or anything an agent reports.
+- **Treat a token like a directory read account.** OU DNs and the printer list describe your network layout. Keep
+  `/api/v1/` reachable only from the apps that need it if your ingress allows it. The recorded last-use address comes
+  from `X-Forwarded-For` and is informational only.
+- **Serial lookup.** The serial number is read with the identity lookup that already runs (IPP printer-device-id, and
+  one more SNMP v2c GET of `prtGeneralSerialNumber` in the same read-only session). No new protocol or write is sent to
+  printers.

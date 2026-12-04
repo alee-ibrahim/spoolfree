@@ -332,7 +332,7 @@ function sidesSupportWarning(sides: string, supported: string[] | undefined): st
 const pick = printerSnapshot;
 
 /** Another device may answer at a new endpoint: forget its identity until Test or the poller reads it again. */
-const NO_IDENTITY = { deviceUuid: null, macAddresses: [] as string[], extraUuids: [] as string[], identityCheckedAt: null, deviceId: null };
+const NO_IDENTITY = { deviceUuid: null, macAddresses: [] as string[], extraUuids: [] as string[], identityCheckedAt: null, deviceId: null, serialNumber: null, serialNumberSource: null };
 
 /** Auto driver mode starts over: no sticky vendor decision, no speed samples. */
 const NO_AUTO_DECISION = { autoVendorReason: null, autoVendorAt: null, speedSamples: [] as SpeedSample[], speedCheckedAt: null };

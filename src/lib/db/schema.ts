@@ -196,11 +196,27 @@ export const printers = pgTable(
     jobsUnsupportedReason: text("jobs_unsupported_reason"),
     lastTestAt: timestamp("last_test_at", { withTimezone: true }),
     lastTest: jsonb("last_test").$type<DriverlessCheck & { error?: string | null; ippPath?: string; ippRequestVersion?: string }>(),
+    /**
+     * 0.9.7: the device's serial number as the device itself reports it, read best-effort with the identity lookup (Test
+     * and the daily poll): "ieee1284" (SN:/SERN: in the IEEE 1284 device ID) or "snmp" (Printer-MIB
+     * prtGeneralSerialNumber). Failed lookups keep the stored value; reset on an endpoint change.
+     */
+    serialNumber: text("serial_number"),
+    serialNumberSource: text("serial_number_source").$type<SerialNumberSource>(),
+    /**
+     * 0.9.7 inventory API: the last change of something the API shows that updatedAt does not cover: the device
+     * identity (MACs, UUID, 1284 device ID, serial) read by Test or the poller, and (database triggers, migration 0014)
+     * any insert, update or delete of the printer's ou_assignments and computer_overrides rows.
+     */
+    inventoryChangedAt: timestamp("inventory_changed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex("printers_name_unique").on(sql`lower(${t.name})`)],
 );
+
+/** Where printers.serial_number came from (0.9.7). */
+export type SerialNumberSource = "ieee1284" | "snmp";
 
 /**
  * Vendor driver packages (driver mode "vendor"): a zip of an INF/CAT/files tree uploaded by an admin. The bytes are
@@ -260,6 +276,8 @@ export const printerStatus = pgTable("printer_status", {
   stateMessage: text("state_message"),
   markers: jsonb("markers").$type<Marker[]>().notNull().default([]),
   pageCount: integer("page_count"),
+  /** 0.9.7: when pageCount was last read from the device (it is kept from an older poll when a poll cannot read it). */
+  pageCountAt: timestamp("page_count_at", { withTimezone: true }),
   /** IPP queued-job-count at the last poll; null when the printer did not report it. Never carried over from an older poll. */
   queuedJobs: integer("queued_job_count"),
   source: text("source").notNull().default("none"),
@@ -268,6 +286,8 @@ export const printerStatus = pgTable("printer_status", {
   lastPolledAt: timestamp("last_polled_at", { withTimezone: true }),
   /** Alert state, used to send webhooks only on transitions. */
   alertKey: text("alert_key"),
+  /** 0.9.7 inventory API: when online, state or stateReasons last changed (the page counter and poll times do not count). */
+  changedAt: timestamp("changed_at", { withTimezone: true }),
 });
 
 export const ouAssignments = pgTable(
@@ -389,6 +409,40 @@ export const agents = pgTable(
   },
   (t) => [uniqueIndex("agents_guid_unique").on(t.objectGuid), uniqueIndex("agents_token_unique").on(t.tokenHash)],
 );
+
+/** Scopes an API token can carry (0.9.7). Only the read-only printer inventory exists. */
+export const API_TOKEN_SCOPES = ["inventory:read"] as const;
+export type ApiTokenScope = (typeof API_TOKEN_SCOPES)[number];
+
+/**
+ * 0.9.7: read-only tokens for other internal apps (GET /api/v1/printers), created and revoked by admins on the API
+ * tokens page. Only the SHA-256 of the token is stored; the token is shown once. They are checked only by the
+ * /api/v1 routes, so they open nothing else (agent, internal, admin or metrics endpoints).
+ */
+export const apiTokens = pgTable(
+  "api_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    description: text("description"),
+    /** Lower-case hex SHA-256 of the whole token. */
+    tokenHash: text("token_hash").notNull(),
+    /** The first characters of the token ("sfi_" + 4), shown so admins can tell tokens apart. Not secret. */
+    tokenPrefix: text("token_prefix").notNull(),
+    scopes: jsonb("scopes").$type<ApiTokenScope[]>().notNull().default(["inventory:read"]),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Recorded at most once a minute per token (and when the address changes). */
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    /** First X-Forwarded-For address (or X-Real-IP) of the last use: informational, set by the ingress. */
+    lastUsedIp: text("last_used_ip"),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedBy: text("revoked_by"),
+  },
+  (t) => [uniqueIndex("api_tokens_token_unique").on(t.tokenHash)],
+);
+
+export type ApiToken = typeof apiTokens.$inferSelect;
 
 export const auditLog = pgTable("audit_log", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
