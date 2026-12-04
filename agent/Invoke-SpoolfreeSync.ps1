@@ -267,6 +267,10 @@ if ($PSCmdlet.ShouldProcess('legacy takeover rules', 'publish')) {
         Set-SpoolfreeTakeoverState -Servers $legacyServers -Rules $legacyRules.ToArray() -Removed $legacyRemoved -Recreated $recreated
     } catch { Write-Log "Publishing takeover rules failed: $($_.Exception.Message)" }
 }
+# 0.9.9: the logged-on users' default printers before any queue changes (registry of the loaded profiles only), so the
+# users whose default is re-created below get it back straight away (after the plan), not only at their next logon.
+$userDefaultsBefore = @()
+try { $userDefaultsBefore = @(Get-SpoolfreeLoadedUserDefaults) } catch { Write-Log "Reading the users' default printers failed: $($_.Exception.Message)" }
 
 # Sync interval from the server (AGENT_SYNC_INTERVAL_MINUTES): update this task's trigger when it changes.
 if ($PSCmdlet.ShouldProcess('Spoolfree Sync task', 'set interval')) {
@@ -369,7 +373,7 @@ function Install-SyncStep($step) {
 # old queue stays; a new driverless queue that cannot be created next to the old one falls back to remove-then-add.
 function Switch-SyncQueue($step) {
     $name = [string]$step.Name
-    $tmp = "$name (Spoolfree)"
+    $tmp = Get-SpoolfreeSwitchQueueName $name
     $left = Get-SpoolfreeQueueByName -Name $tmp
     if ($left -and ([string]$left.Comment).StartsWith('Managed by Spoolfree')) { Remove-SpoolfreeQueue -Name $tmp }
     $v = Get-SpoolfreeVendorDriver $step.Printer
@@ -487,6 +491,24 @@ if ($lateRemoved.Count -and $PSCmdlet.ShouldProcess('legacy takeover rules', 'pu
     foreach ($k in $lateRemoved.Keys) { $legacyRemoved[$k] = $lateRemoved[$k] }
     try { Set-SpoolfreeTakeoverState -Servers $legacyServers -Rules $legacyRules.ToArray() -Removed $lateRemoved -Recreated @{} }
     catch { Write-Log "Publishing takeover rules failed: $($_.Exception.Message)" }
+}
+# 0.9.9: users whose default was a queue re-created (or replaced) above get it back now, under its final name: a one-off
+# task in each logged-on user's session sets it (Set-SpoolfreeUserDefault.ps1 -DefaultOnly). Users without a session
+# get it at their next logon (PendingDefault, and the logon task's rename/replace restore).
+if ($userDefaultsBefore.Count -and $PSCmdlet.ShouldProcess('users'' default printer', 'restore')) {
+    try {
+        $moved = @{}
+        foreach ($k in $recreated.Keys) { $moved[[string]$k] = [string]$recreated[$k] }
+        foreach ($k in $lateRemoved.Keys) { $moved[[string]$k] = [string]$lateRemoved[$k] }
+        $existingAfter = @()
+        if (@($userDefaultsBefore | Where-Object { ([string]$_.Default).EndsWith((Get-SpoolfreeSwitchQueueName ''), [StringComparison]::OrdinalIgnoreCase) }).Count) {
+            $existingAfter = @(Get-Printer -ErrorAction Stop | ForEach-Object { [string]$_.Name })
+        }
+        $restores = @(Get-SpoolfreeSessionDefaultRestores -Before $userDefaultsBefore -Moved $moved -Added @($added) -Existing $existingAfter)
+        if ($restores.Count) {
+            foreach ($line in @(Start-SpoolfreeUserDefaultRestore -Restores $restores -Script (Join-Path $PSScriptRoot 'Set-SpoolfreeUserDefault.ps1'))) { Write-Log $line }
+        }
+    } catch { Write-Log "Restoring the users' default printers failed: $($_.Exception.Message)" }
 }
 # Takeover safety: a printer whose legacy queue was removed here (this or an earlier sync) but that could not be
 # created leaves the PC without that printer. Reported as critical (Agents page) until it is fixed.

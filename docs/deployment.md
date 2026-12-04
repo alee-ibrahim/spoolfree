@@ -206,8 +206,8 @@ that contain spaces.
   Spoolfree comment are left alone.
 - `printers rename <old-name> <new-name> [--dry-run]` changes only the name. The id stays, so assignments, defaults,
   overrides, status and print history stay with the printer. At their next sync agents remove the old queue and add it
-  under the new name; users' default printer follows at their next logon
-  ([agent.md](agent.md#default-printer-after-a-rename-or-replace)). A change of case only is allowed.
+  under the new name; users' default printer follows straight away for logged-on users (agent 0.9.9+) and at the next
+  logon for the others ([agent.md](agent.md#default-printer-after-a-rename-or-replace)). A change of case only is allowed.
 
 `--dry-run` prints what would change and writes nothing. Both write one audit row with actor `cli` (`printer.delete`
 with what was removed, or `printer.update` with the old and new name). An unknown name, a new name that another printer

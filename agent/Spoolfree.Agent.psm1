@@ -11,7 +11,7 @@
 
 Set-StrictMode -Version 2.0
 
-$script:AgentVersion = '0.9.8'
+$script:AgentVersion = '0.9.9'
 $script:RegistryRoot = 'HKLM:\SOFTWARE\Spoolfree'
 $script:PrinterRegistry = 'HKLM:\SOFTWARE\Spoolfree\Printers'
 $script:CommentPrefix = 'Managed by Spoolfree'
@@ -1216,6 +1216,211 @@ function Get-SpoolfreeDefaultRestore {
     }
     if ($CurrentDefault -and $CurrentDefault -ieq $to) { return $null }
     return $to
+}
+
+# ---------------------------------------------------------------------------
+# Default printer right after a replace (0.9.9): the sync gives logged-on users their default back at once
+# ---------------------------------------------------------------------------
+
+# Make-before-break switch: the new queue is created as "<name> (Spoolfree)", then renamed to <name>.
+$script:SwitchQueueSuffix = ' (Spoolfree)'
+# Profiles of real users in HKEY_USERS (domain/local accounts and Entra ID accounts); not services, not *_Classes.
+$script:UserSidPattern = '^S-1-(5-21|12-1)-\d+(-\d+)*$'
+$script:DefaultRestoreTaskPrefix = 'Spoolfree Default Restore '
+
+function Get-SpoolfreeSwitchQueueName {
+    <# Pure: the temporary name of a queue during a make-before-break switch ("<name> (Spoolfree)"). #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Name)
+    return "$Name$($script:SwitchQueueSuffix)"
+}
+
+function ConvertFrom-SpoolfreeDeviceValue {
+    <# Pure: the queue name in a per-user "Device" value ("Name,winspool,Ne00:"), or $null. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if (-not $Value) { return $null }
+    $parts = $Value.Split(',')
+    if ($parts.Count -ge 3) { return ($parts[0..($parts.Count - 3)] -join ',') }
+    return $parts[0]
+}
+
+function Get-SpoolfreeFinalQueueName {
+    <#
+    .SYNOPSIS
+        0.9.9, pure: when $Name is the temporary "<name> (Spoolfree)" queue of a make-before-break switch and that queue
+        no longer exists (it was renamed to <name>), the existing <name> (as Windows spells it); else $null.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Name, [AllowEmptyCollection()][string[]]$Existing = @())
+    $suffix = $script:SwitchQueueSuffix
+    if (-not $Name -or $Name.Length -le $suffix.Length -or -not $Name.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    if (@($Existing | Where-Object { $_ -ieq $Name }).Count) { return $null }
+    $base = $Name.Substring(0, $Name.Length - $suffix.Length)
+    $hit = @($Existing | Where-Object { $_ -ieq $base }) | Select-Object -First 1
+    if ($hit) { return [string]$hit }
+    return $null
+}
+
+function Get-SpoolfreeLoadedUserDefaults {
+    <#
+    .SYNOPSIS
+        0.9.9: the default printer of every user profile loaded on this PC, read by SYSTEM from
+        HKEY_USERS\<SID>\Software\Microsoft\Windows NT\CurrentVersion\Windows (value Device). Registry only (no printer
+        or WMI query), so it is cheap enough for every sync. Entries: Sid, Default. Users without a default are left out.
+    #>
+    param(
+        [scriptblock]$GetSids = { @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction Stop | ForEach-Object { [string]$_.PSChildName }) },
+        [scriptblock]$ReadDevice = {
+            param($sid)
+            (Get-ItemProperty -LiteralPath "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows NT\CurrentVersion\Windows" -Name Device -ErrorAction SilentlyContinue).Device
+        }
+    )
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($sid in @(& $GetSids)) {
+        $sid = [string]$sid
+        if ($sid -notmatch $script:UserSidPattern) { continue }
+        $d = $null
+        try { $d = ConvertFrom-SpoolfreeDeviceValue ([string](& $ReadDevice $sid)) } catch { }
+        if ($d) { $out.Add([pscustomobject]@{ Sid = $sid; Default = $d }) }
+    }
+    return $out.ToArray()
+}
+
+function Get-SpoolfreeSessionDefaultRestores {
+    <#
+    .SYNOPSIS
+        0.9.9, pure: whose default printer the sync should give back now, and which queue.
+    .DESCRIPTION
+        -Before: the users' defaults read before the queues changed (Get-SpoolfreeLoadedUserDefaults).
+        -Moved: old queue name -> new queue name for the queues this sync removed and created again (Replace, a switch to
+        or from a vendor driver, a rename) or replaced (a legacy queue removed while its Spoolfree queue was created).
+        Only moves whose new queue was created in this sync (-Added) count; a failed switch keeps the old queue.
+        A default that is a temporary "<name> (Spoolfree)" queue that no longer exists (left by an agent before 0.9.9)
+        becomes <name> when it exists (-Existing: queue names now).
+        Entries: Sid, From, Queue, Reason ('recreated' or 'switch-name').
+    #>
+    param(
+        [AllowEmptyCollection()][object[]]$Before = @(),
+        [hashtable]$Moved = @{},
+        [AllowEmptyCollection()][string[]]$Added = @(),
+        [AllowEmptyCollection()][string[]]$Existing = @()
+    )
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($b in @($Before)) {
+        $from = [string](Get-SpoolfreeProperty $b 'Default')
+        $sid = [string](Get-SpoolfreeProperty $b 'Sid')
+        if (-not $from -or -not $sid) { continue }
+        $to = $null
+        foreach ($k in $Moved.Keys) { if ([string]$k -ieq $from) { $to = [string]$Moved[$k]; break } }
+        if ($to -and @($Added | Where-Object { $_ -ieq $to }).Count) {
+            $out.Add([pscustomobject]@{ Sid = $sid; From = $from; Queue = $to; Reason = 'recreated' })
+            continue
+        }
+        $final = Get-SpoolfreeFinalQueueName -Name $from -Existing $Existing
+        if ($final) { $out.Add([pscustomobject]@{ Sid = $sid; From = $from; Queue = $final; Reason = 'switch-name' }) }
+    }
+    return $out.ToArray()
+}
+
+function Get-SpoolfreeSessionUsers {
+    <#
+    .SYNOPSIS
+        0.9.9: the users with a desktop session on this PC (console and Remote Desktop), one entry per user: Sid and
+        User (DOMAIN\name), from the owners of explorer.exe. Empty when nobody is logged on.
+    #>
+    param(
+        [scriptblock]$GetShellOwners = {
+            @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | ForEach-Object {
+                    $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+                    $s = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+                    if ($o -and $o.ReturnValue -eq 0 -and $o.User -and $s -and $s.ReturnValue -eq 0 -and $s.Sid) {
+                        [pscustomobject]@{ Sid = [string]$s.Sid; User = "$($o.Domain)\$($o.User)" }
+                    }
+                })
+        }
+    )
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($s in @(& $GetShellOwners)) {
+        $sid = [string](Get-SpoolfreeProperty $s 'Sid')
+        $user = [string](Get-SpoolfreeProperty $s 'User')
+        if (-not $user -or $sid -notmatch $script:UserSidPattern -or $seen.ContainsKey($sid)) { continue }
+        $seen[$sid] = $true
+        $out.Add([pscustomobject]@{ Sid = $sid; User = $user })
+    }
+    return $out.ToArray()
+}
+
+function Start-SpoolfreeUserDefaultRestore {
+    <#
+    .SYNOPSIS
+        0.9.9: gives users their default printer back right after the sync re-created it, instead of at their next logon.
+    .DESCRIPTION
+        For each entry of Get-SpoolfreeSessionDefaultRestores (Sid, Queue):
+        1. stores Queue as PendingDefault in the user's loaded profile (HKEY_USERS\<SID>\Software\Spoolfree). The logon
+           task applies a PendingDefault at the next logon, so the default is restored then if nothing does it sooner.
+        2. when the user has a desktop session, starts a one-off task "\Spoolfree\Spoolfree Default Restore <id>" as that
+           user (interactive principal, like the test page) running Set-SpoolfreeUserDefault.ps1 -DefaultOnly, which sets
+           the default with WScript.Network in the user's own session (Windows keeps the default per user). Only fixed
+           paths are on its command line. It does not wait; the next sync removes the finished task.
+        A 'switch-name' entry whose PendingDefault is already stored is skipped (asked before; the next logon applies it),
+        so a PC where the restore cannot work does not start a task at every sync.
+        Returns one line per entry for the sync log.
+    #>
+    param(
+        [AllowEmptyCollection()][object[]]$Restores = @(),
+        # Set-SpoolfreeUserDefault.ps1 in the folder the sync runs from. Mandatory: $PSScriptRoot is empty in parameter
+        # defaults on Windows PowerShell 5.1.
+        [Parameter(Mandatory)][string]$Script,
+        [scriptblock]$GetSessions = { Get-SpoolfreeSessionUsers },
+        [scriptblock]$GetPending = {
+            param($sid)
+            (Get-ItemProperty -LiteralPath "Registry::HKEY_USERS\$sid\Software\Spoolfree" -Name PendingDefault -ErrorAction SilentlyContinue).PendingDefault
+        },
+        [scriptblock]$SetPending = {
+            param($sid, $queue)
+            $k = "Registry::HKEY_USERS\$sid\Software\Spoolfree"
+            if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -LiteralPath $k -Name PendingDefault -Value $queue -PropertyType String -Force -ErrorAction Stop | Out-Null
+        },
+        [scriptblock]$RegisterTask = {
+            param($name, $user, $script)
+            $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $action = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -DefaultOnly"
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Hidden
+            Register-ScheduledTask -TaskName $name -TaskPath '\Spoolfree\' -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName $name -TaskPath '\Spoolfree\' -ErrorAction Stop
+        }
+    )
+    $lines = New-Object System.Collections.Generic.List[string]
+    $sessions = $null
+    foreach ($r in @($Restores)) {
+        $sid = [string](Get-SpoolfreeProperty $r 'Sid')
+        $queue = [string](Get-SpoolfreeProperty $r 'Queue')
+        $from = [string](Get-SpoolfreeProperty $r 'From')
+        if (-not $sid -or -not $queue) { continue }
+        if ([string](Get-SpoolfreeProperty $r 'Reason') -eq 'switch-name') {
+            $already = $null
+            try { $already = [string](& $GetPending $sid) } catch { }
+            if ($already -and $already -ieq $queue) { continue }
+        }
+        try { & $SetPending $sid $queue }
+        catch { $lines.Add("Default printer of ${sid}: could not store '$queue' for the next logon: $($_.Exception.Message)"); continue }
+        if ($null -eq $sessions) {
+            $sessions = @()
+            try { $sessions = @(& $GetSessions) } catch { $lines.Add("Default printer: could not list the logged-on users: $($_.Exception.Message)") }
+        }
+        $s = @($sessions | Where-Object { [string](Get-SpoolfreeProperty $_ 'Sid') -eq $sid }) | Select-Object -First 1
+        if (-not $s) { $lines.Add("Default printer of ${sid}: '$queue' (was '$from') is set at the next logon (no desktop session now)."); continue }
+        $user = [string](Get-SpoolfreeProperty $s 'User')
+        $task = "$($script:DefaultRestoreTaskPrefix)$([guid]::NewGuid().ToString('N'))"
+        try {
+            & $RegisterTask $task $user $Script
+            $lines.Add("Default printer of ${user}: '$queue' (was '$from') restore started in the user's session.")
+        } catch {
+            $lines.Add("Default printer of ${user}: could not start the restore now ($($_.Exception.Message)); '$queue' is set at the next logon.")
+        }
+    }
+    return $lines.ToArray()
 }
 
 # ---------------------------------------------------------------------------
@@ -2683,9 +2888,7 @@ function Get-SpoolfreeUserDefaultQueue {
     <# The user's current default queue name (HKCU ...\Windows\Device = "Name,winspool,Ne00:"). #>
     $v = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' -Name Device -ErrorAction SilentlyContinue
     if (-not $v -or -not $v.Device) { return $null }
-    $parts = ([string]$v.Device).Split(',')
-    if ($parts.Count -ge 3) { return ($parts[0..($parts.Count - 3)] -join ',') }
-    return $parts[0]
+    return (ConvertFrom-SpoolfreeDeviceValue ([string]$v.Device))
 }
 
 # ---------------------------------------------------------------------------
@@ -4170,15 +4373,15 @@ function Send-SpoolfreeTestPageAsUser {
 function Remove-SpoolfreeTestPageTasks {
     <#
     .SYNOPSIS
-        Removes one-off test page tasks left by an interrupted run: registered more than 15 minutes ago (a running test
-        page is never touched), or with no readable registration date.
+        Removes one-off test page tasks left by an interrupted run, and (0.9.9) finished one-off default printer restore
+        tasks: registered more than 15 minutes ago (a running one is never touched), or with no readable registration date.
     #>
     param(
         [scriptblock]$GetTasks = { @(Get-ScheduledTask -TaskPath '\Spoolfree\' -ErrorAction SilentlyContinue) },
         [scriptblock]$Unregister = { param($name) Unregister-ScheduledTask -TaskName $name -TaskPath '\Spoolfree\' -Confirm:$false -ErrorAction SilentlyContinue },
         [datetime]$Now = (Get-Date)
     )
-    foreach ($t in @(& $GetTasks | Where-Object { $_ -and ([string]$_.TaskName).StartsWith($script:TestPageTaskPrefix) })) {
+    foreach ($t in @(& $GetTasks | Where-Object { $_ -and (([string]$_.TaskName).StartsWith($script:TestPageTaskPrefix) -or ([string]$_.TaskName).StartsWith($script:DefaultRestoreTaskPrefix)) })) {
         $at = [datetime]::MinValue
         $date = [string](Get-SpoolfreeProperty $t 'Date')
         if ($date -and [datetime]::TryParse($date, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$at) -and ($Now - $at).TotalMinutes -lt 15) { continue }

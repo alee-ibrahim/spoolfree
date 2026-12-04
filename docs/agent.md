@@ -32,7 +32,8 @@ closed printed nothing. From 0.7.7 an agent re-creates such queues that it made 
 
 - if the printer has a vendor driver (Driver setting), the vendor queue replaces it as usual;
 - otherwise it tries `Add-Printer -IppURL` under a temporary name next to the old queue, then removes the old queue and
-  renames the new one (make-before-break), so the queue name and users' default printer stay;
+  renames the new one (make-before-break), so the queue name stays and users' default printer is set back to it
+  (straight away for logged-on users from 0.9.9, see [Default printer after a rename or replace](#default-printer-after-a-rename-or-replace));
 - if that fails, the old queue stays and the PC reports *"needs a vendor driver"* for the printer (Agents page). The
   agent tries again after 24 hours (`MigrateTried` in the queue's marker), because a failing `-IppURL` can take 90
   seconds.
@@ -559,7 +560,25 @@ Renaming a printer or using **Replace** removes the queue and creates it again, 
 for users who had it. The sync publishes which queues it re-created (old name → new name, with the time) in
 `HKLM:\SOFTWARE\Spoolfree\Public` (`Takeover.recreated`). The logon task records each user's default at every logon;
 at the next logon, if that queue was re-created since, the new queue becomes the user's default again. A default the user
-chose after the re-creation is left alone. Users who stay logged on get it back at their next logon.
+chose after the re-creation is left alone.
+
+**Logged-on users get it back straight away (0.9.9).** Before it changes any queue, the sync reads the default printer
+of every loaded user profile (`HKEY_USERS\<SID>\...\Windows`, value `Device`; registry only). After the queues are done,
+each user whose default was a queue this sync re-created (Replace, a switch to or from a vendor driver, a rename) or
+replaced (a legacy queue removed while its Spoolfree queue was created) gets:
+
+1. `PendingDefault` = the final queue name in `HKEY_USERS\<SID>\Software\Spoolfree`, which the logon task applies at the
+   next logon if nothing does it sooner;
+2. when the user has a desktop session (an `explorer.exe` they own, console or Remote Desktop), a one-off task
+   `\Spoolfree\Spoolfree Default Restore <id>` that runs as that user, in their session, `Set-SpoolfreeUserDefault.ps1
+   -DefaultOnly`. It sets the default with `WScript.Network` (Windows keeps the default per user; no `Win32_Printer`
+   query) and records it. `-DefaultOnly` does no takeover, no unmanaged removal and no policy default mid-session. The
+   next sync removes the finished task.
+
+The default becomes the queue's final name, never the temporary `<name> (Spoolfree)` queue that a make-before-break
+switch creates and then renames. A user left on such a temporary queue by an older agent is moved to `<name>` at the
+next sync (if logged on) or the next logon. A switch that fails keeps the old queue, so nothing changes for its users.
+Users who are not logged on get their default back at their next logon, as before.
 
 ## Default duplex
 
