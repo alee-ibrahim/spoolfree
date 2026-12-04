@@ -5,7 +5,7 @@ import { printerUri } from "./ipp/interpret";
 import type { Resolution } from "./resolve";
 import type { AgentUpdateOffer } from "./agent-bundle";
 import type { DriverDecision, PackageForMatch } from "./drivers/auto";
-import type { DriverInf } from "./db/schema";
+import type { DriverInf, InfArchitecture } from "./db/schema";
 import { keyId, publicKeyRaw, randomToken, signBytes } from "./crypto/signing";
 import type { SignedCommand } from "./test-print/command";
 import { serialsFromDeviceId, type ManifestUnmanaged } from "./unmanaged";
@@ -65,6 +65,11 @@ export interface ManifestDriver {
   /** Port: raw9100 (Standard TCP/IP RAW, port 9100), lpr (Standard TCP/IP LPR, lprQueue) or ipp (ippUrl). */
   protocol: "raw9100" | "lpr" | "ipp";
   lprQueue: string | null;
+  /**
+   * 0.9.9: architectures the INF has drivers for (x64, arm64, x86). Agents on an architecture not listed keep the
+   * driverless queue without downloading the package. Absent for packages uploaded before 0.9.9 (agents read the INF).
+   */
+  architectures?: InfArchitecture[];
 }
 
 export interface ManifestPrinter {
@@ -269,6 +274,7 @@ function toManifestDriver(d: Pick<DriverDecision, "protocol" | "lprQueue">, pkg:
     catalog: inf.catalog,
     protocol: d.protocol,
     lprQueue: d.protocol === "lpr" ? (d.lprQueue ?? "lp") : null,
+    ...(inf.architectures?.length ? { architectures: inf.architectures } : {}),
   };
 }
 

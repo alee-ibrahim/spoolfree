@@ -12,9 +12,16 @@
        queue (the printer the connection is a copy of, the OU default or the first Spoolfree printer).
     2. If the user's default printer was a queue removed by takeover, the replacing Spoolfree queue
        becomes the default.
+    2c. (0.9.9) A default left on the temporary "<name> (Spoolfree)" queue of a make-before-break switch, which no
+       longer exists, becomes <name>.
     3. Applies the default printer chosen by Spoolfree policy, but only when that policy value changed
        since it was last applied for this user, so a user's own choice is otherwise kept.
+.PARAMETER DefaultOnly
+    (0.9.9) Run by the one-off "Spoolfree Default Restore" task that the sync starts in a logged-on user's session right
+    after it re-created that user's default printer: only steps 2 (PendingDefault, carry-over) and 2c, then records the
+    default. No takeover, no unmanaged removal and no policy default mid-session.
 #>
+param([switch]$DefaultOnly)
 $ErrorActionPreference = 'SilentlyContinue'
 Import-Module (Join-Path $PSScriptRoot 'Spoolfree.Agent.psm1') -Force
 
@@ -40,7 +47,7 @@ if (-not (Test-Path $userKey)) { New-Item -Path $userKey -Force | Out-Null }
 $currentDefault = Get-SpoolfreeUserDefaultQueue   # read BEFORE removing anything
 $takeover = Get-SpoolfreeTakeoverState
 $removedHere = @{}
-if ($takeover) {
+if ($takeover -and -not $DefaultOnly) {
     $results = New-Object System.Collections.Generic.List[object]
     $servers = @(Get-SpoolfreeProperty $takeover 'servers' | Where-Object { $_ } | ForEach-Object { [string]$_ })
     $rules = @(Get-SpoolfreeProperty $takeover 'rules' | Where-Object { $_ })
@@ -79,7 +86,7 @@ if ($takeover) {
 
 # --- 1b. Unmanaged printers: the user's own connections (0.9.0) ---------------------------------------------
 $unmanaged = Get-SpoolfreeProperty $takeover 'unmanaged'
-if ($unmanaged) {
+if ($unmanaged -and -not $DefaultOnly) {
     $u = Get-SpoolfreeUnmanagedSettings ([pscustomobject]@{ unmanaged = $unmanaged })
     $userResults = New-Object System.Collections.Generic.List[object]
     $existingNow = @(Get-Printer | ForEach-Object { [string]$_.Name })
@@ -146,14 +153,24 @@ $lastKnown = Get-ItemProperty -Path $userKey -ErrorAction SilentlyContinue
 $lastName = if ($lastKnown -and $lastKnown.PSObject.Properties['LastKnownDefault']) { [string]$lastKnown.LastKnownDefault } else { '' }
 $lastAt = if ($lastKnown -and $lastKnown.PSObject.Properties['LastKnownDefaultAt']) { [string]$lastKnown.LastKnownDefaultAt } else { '' }
 $existingNames = @(Get-Printer | ForEach-Object { [string]$_.Name })
-$restore = Get-SpoolfreeDefaultRestore -CurrentDefault $currentDefault -LastKnownDefault $lastName -LastKnownAt $lastAt `
-    -Recreated (Get-SpoolfreeProperty $takeover 'recreated') -Existing $existingNames
-if ($restore -and (Set-UserDefault $restore)) { $currentDefault = $restore }
+# Mid-session (-DefaultOnly) the sync already said which default to restore (PendingDefault, step 2); the logon-time
+# record could be older than a choice the user made since, so it is not used then.
+if (-not $DefaultOnly) {
+    $restore = Get-SpoolfreeDefaultRestore -CurrentDefault $currentDefault -LastKnownDefault $lastName -LastKnownAt $lastAt `
+        -Recreated (Get-SpoolfreeProperty $takeover 'recreated') -Existing $existingNames
+    if ($restore -and (Set-UserDefault $restore)) { $currentDefault = $restore }
+}
+
+# --- 2c. Default left on a temporary switch queue (0.9.9) -----------------------------------------------
+# Before 0.9.9 a user who stayed logged on through a make-before-break switch could end up with the temporary
+# "<name> (Spoolfree)" queue as default; that queue is renamed to <name>, so the default becomes <name>.
+$final = Get-SpoolfreeFinalQueueName -Name (Get-SpoolfreeUserDefaultQueue) -Existing $existingNames
+if ($final) { Set-UserDefault $final | Out-Null }
 
 # --- 3. Policy default --------------------------------------------------------------------------------
 $wanted = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Spoolfree\Public' -Name DefaultPrinter).DefaultPrinter
 $applied = (Get-ItemProperty -Path $userKey -Name AppliedDefault).AppliedDefault
-if ($wanted -and $applied -ne $wanted) {
+if ($wanted -and $applied -ne $wanted -and -not $DefaultOnly) {
     if (Set-UserDefault $wanted) {
         New-ItemProperty -Path $userKey -Name AppliedDefault -Value $wanted -PropertyType String -Force | Out-Null
     }

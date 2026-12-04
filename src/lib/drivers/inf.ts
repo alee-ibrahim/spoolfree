@@ -4,6 +4,8 @@
  * %token% strings resolved from [Strings].
  */
 
+import type { InfArchitecture } from "../db/schema";
+
 export const PRINTER_CLASS_GUID = "{4d36e979-e325-11ce-bfc1-08002be10318}";
 
 export interface ParsedInf {
@@ -16,6 +18,11 @@ export interface ParsedInf {
   manufacturers: string[];
   /** Models from NTamd64-decorated models sections, de-duplicated by name. */
   models: { name: string; hardwareIds: string[] }[];
+  /**
+   * 0.9.9: architectures [Manufacturer] decorates models sections for (NTamd64 -> x64, NTarm64 -> arm64, NTx86 or no
+   * decoration -> x86), sorted. Agents on other architectures leave the package out (an ARM64 PC cannot use amd64 drivers).
+   */
+  architectures: InfArchitecture[];
 }
 
 /** INF text: UTF-16LE (BOM or zero bytes), UTF-8 (BOM) or Windows-1252-ish. */
@@ -123,12 +130,19 @@ export function parseInf(text: string): ParsedInf {
   const manufacturers: string[] = [];
   const models: { name: string; hardwareIds: string[] }[] = [];
   const seen = new Set<string>();
+  const archs = new Set<InfArchitecture>();
   for (const line of secs.get("manufacturer") ?? []) {
     const kv = keyValue(line);
     // "%Mfg% = Section, NTamd64, NTamd64.10.0" or just "Section, NTamd64" (no name).
     const [mfgRaw, rest] = kv ?? ["", line];
     const [section, ...decorations] = splitValues(rest);
     if (!section) continue;
+    if (!decorations.some((d) => d)) archs.add("x86");
+    for (const d of decorations) {
+      if (/^ntamd64(\.|$)/i.test(d)) archs.add("x64");
+      else if (/^ntarm64(\.|$)/i.test(d)) archs.add("arm64");
+      else if (/^ntx86(\.|$)/i.test(d)) archs.add("x86");
+    }
     if (mfgRaw) {
       const mfg = resolve(mfgRaw);
       if (mfg && !manufacturers.includes(mfg)) manufacturers.push(mfg);
@@ -159,5 +173,6 @@ export function parseInf(text: string): ParsedInf {
     catalogFile: catalog ? unquote(catalog) : null,
     manufacturers,
     models,
+    architectures: [...archs].sort(),
   };
 }
