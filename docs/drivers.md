@@ -46,6 +46,13 @@ A printer in auto mode gets a vendor driver when any of these is true:
    this way. Printers that do not keep completed jobs are not measured.
 4. **Static hint.** The printer is raster only (no PDF), has no raster compression (`compression-supported` is only
    `none`), is colour, and its PWG raster resolution is 600 dpi or more. A 300-dpi colour inkjet is not affected.
+5. **Slow to open documents (0.9.8).** On the same interval, the poller times the query the IPP Class Driver makes
+   whenever an app opens a document on the printer (Word, a PDF reader): `Get-Printer-Attributes` for `all` plus
+   `media-col-database`. The app waits for it, so a slow device makes every document open slow, and some PDF readers
+   show "Waiting for printer connection". The faster of two tries above `DRIVER_AUTO_SLOW_CAPABILITIES_SECONDS`
+   (default 4 s; a timeout counts as slow) means a vendor driver: a vendor queue on a TCP/IP port does not ask the
+   printer. Measured example: a Brother MFC-L5700DN on 2022 firmware took 58 s to answer, and opening a document with
+   it as the default printer took about 37 s on every PC; healthy printers answer in well under 2 s.
 
 Otherwise the printer gets the driverless queue.
 
@@ -54,7 +61,7 @@ reason (`printers.auto_vendor_reason`, plus an audit row `printer.driver_auto`).
 changes the printer's driver mode or replaces the device. To have auto mode decide again, use **Re-evaluate driver
 (auto)** in the printer's menu.
 
-Rules 1, 2 and 4 use the last **Test**. In 0.7, Test also reads `printer-device-id` and `compression-supported`.
+Rules 1, 2 and 4 use the last **Test**; rules 3 and 5 are measured by the poller. In 0.7, Test also reads `printer-device-id` and `compression-supported`.
 Re-test old printers, from the UI or with `spoolfree-cli printers test`, so auto mode has these.
 
 ### Which package auto mode uses
@@ -255,6 +262,7 @@ vendor queues show "<queue>: <driver> on <port>", with a **Vendor fallback** bad
 | `DRIVER_AUTO_SLOW_MIN_JOBS` | `3` | Jobs needed before speed counts. |
 | `DRIVER_AUTO_SLOW_MIN_PAGES` | `2` | Jobs with fewer pages are not measured. |
 | `DRIVER_AUTO_SPEED_INTERVAL_MINUTES` | `30` | How often the poller reads completed jobs; `0` turns speed measuring off. |
+| `DRIVER_AUTO_SLOW_CAPABILITIES_SECONDS` | `4` | Auto mode: a capability query (all + `media-col-database`) slower than this means a vendor driver; `0` turns it off. |
 
 ## Not done yet
 

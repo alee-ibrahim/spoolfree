@@ -164,6 +164,12 @@ const schema = z.object({
   DRIVER_AUTO_SLOW_MIN_PAGES: z.coerce.number().int().min(1).default(2),
   /** How often the poller reads completed jobs (IPP Get-Jobs) of auto-mode printers; 0 turns speed measuring off. */
   DRIVER_AUTO_SPEED_INTERVAL_MINUTES: z.coerce.number().int().min(0).default(30),
+  /**
+   * 0.9.8, auto mode: a printer slower than this (seconds) to answer the capability query of the Windows IPP Class
+   * Driver (Get-Printer-Attributes all + media-col-database, made whenever an app opens a document) gets a vendor
+   * driver. Measured on the speed interval; 0 turns it off.
+   */
+  DRIVER_AUTO_SLOW_CAPABILITIES_SECONDS: z.coerce.number().min(0).default(4),
 
   // Test print (0.8)
   /** At most one test print per printer in this many seconds (both modes), so a double click cannot flood paper. */
@@ -248,5 +254,10 @@ export function agentStaleCutoff(): number {
 /** Auto driver mode thresholds from the environment. */
 export function autoSettings() {
   const c = config();
-  return { slowSecondsPerPage: c.DRIVER_AUTO_SLOW_SECONDS_PER_PAGE, slowMinJobs: c.DRIVER_AUTO_SLOW_MIN_JOBS, slowMinPages: c.DRIVER_AUTO_SLOW_MIN_PAGES };
+  return {
+    slowSecondsPerPage: c.DRIVER_AUTO_SLOW_SECONDS_PER_PAGE,
+    slowMinJobs: c.DRIVER_AUTO_SLOW_MIN_JOBS,
+    slowMinPages: c.DRIVER_AUTO_SLOW_MIN_PAGES,
+    slowCapabilitiesSeconds: c.DRIVER_AUTO_SLOW_CAPABILITIES_SECONDS,
+  };
 }

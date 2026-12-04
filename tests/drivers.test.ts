@@ -5,6 +5,7 @@ import { DriverPackageError, driverNames, inspectDriverPackage } from "@/lib/dri
 import { bufferSource, listEntries, readEntry, unsafeEntryName } from "@/lib/drivers/zip";
 import { buildManifest, manifestNamesPackage } from "@/lib/manifest";
 import { brotherInf, makeZip } from "./helpers/zip";
+import { measureCapabilities } from "@/lib/status/poller";
 
 const DEVICE_ID = "MFG:Brother;CMD:PJL,PCL,PCLXL,URF;MDL:HL-3150CDN series;CLS:PRINTER;CID:Brother Laser Type1;";
 
@@ -234,6 +235,50 @@ describe("auto driver mode", () => {
     expect(medianSecondsPerPage(slow, { slowMinJobs: 3, slowMinPages: 2 })).toEqual({ median: 30, jobs: 3 });
     expect(vendorReason(printer({ speedSamples: slow }))).toBe("slow: median 30 s/page over 3 jobs");
     expect(vendorReason(printer({ speedSamples: slow.slice(0, 2) }))).toBeNull();
+  });
+
+  it("wants a vendor driver when the printer is slow to report its capabilities (0.9.8)", () => {
+    expect(vendorReason(printer({ capabilitiesSeconds: 58.2 }))).toBe("slow to open documents: the printer took 58 s to report its capabilities");
+    expect(vendorReason(printer({ capabilitiesSeconds: 1.5 }))).toBeNull();
+    expect(vendorReason(printer({ capabilitiesSeconds: null }))).toBeNull();
+    expect(vendorReason(printer())).toBeNull();
+    // 0 (or no setting) turns the rule off.
+    const off = { slowSecondsPerPage: 20, slowMinJobs: 3, slowMinPages: 2, slowCapabilitiesSeconds: 0 };
+    expect(vendorReason(printer({ capabilitiesSeconds: 58 }), off)).toBeNull();
+    expect(vendorReason(printer({ capabilitiesSeconds: 58 }), { slowSecondsPerPage: 20, slowMinJobs: 3, slowMinPages: 2 })).toBeNull();
+    // Sticky, and auto mode then uses the matching package.
+    const slowOpen = printer({ deviceId: DEVICE_ID, capabilitiesSeconds: 37 });
+    expect(newStickyReason(slowOpen)).toMatch(/^slow to open documents/);
+    expect(newStickyReason(printer({ driverMode: "driverless", capabilitiesSeconds: 37 }))).toBeNull();
+    expect(decideDriver({ ...slowOpen, autoVendorReason: newStickyReason(slowOpen) }, [exactPkg])).toMatchObject({ mode: "vendor", source: "auto", match: "exact" });
+  });
+
+  it("measures the capability query: the faster of two tries, timeouts count, other errors say nothing (0.9.8)", async () => {
+    const p = { host: "192.0.2.10", port: 631, ippPath: "/ipp/print", useTls: false };
+    const calls: { requested: string[]; timeoutMs: number }[] = [];
+    const after = (ms: number, fail?: Error) => async (_uri: string, requested: string[], timeoutMs: number) => {
+      calls.push({ requested, timeoutMs });
+      await new Promise((r) => setTimeout(r, ms));
+      if (fail) throw fail;
+    };
+    // Fast: one try, the Class Driver's query (all + media-col-database).
+    const fast = await measureCapabilities(p, 0.5, after(5));
+    expect(fast).not.toBeNull();
+    expect(fast!).toBeLessThan(0.5);
+    expect(calls).toEqual([{ requested: ["all", "media-col-database"], timeoutMs: 15_000 }]);
+    // Slow: tried twice, the faster try counts.
+    calls.length = 0;
+    let n = 0;
+    const slowThenFast = async (uri: string, requested: string[], timeoutMs: number) => after(n++ === 0 ? 80 : 30)(uri, requested, timeoutMs);
+    const s = await measureCapabilities(p, 0.01, slowThenFast);
+    expect(n).toBe(2);
+    expect(s!).toBeGreaterThanOrEqual(0.02);
+    expect(s!).toBeLessThan(0.08);
+    // A refused or unreachable device says nothing about speed.
+    expect(await measureCapabilities(p, 4, after(1, new Error("connect ECONNREFUSED")))).toBeNull();
+    // Off.
+    expect(await measureCapabilities(p, 0, after(1))).toBeNull();
+    expect(await measureCapabilities(p, undefined, after(1))).toBeNull();
   });
 
   it("uses a matching package, or says which one is needed", () => {
